@@ -55,10 +55,10 @@ def validate_production_settings(
         not secret_key
         or secret_key.startswith('django-insecure-')
         or secret_key == 'change-me-in-production'
-        or len(secret_key) < 32
+        or len(secret_key) < 50
     ):
         raise ImproperlyConfigured(
-            'DJANGO_SECRET_KEY must be set to a strong (>=32 char) non-default secret when DJANGO_DEBUG=False.'
+            'DJANGO_SECRET_KEY must be set to a strong (>=50 char) non-default secret when DJANGO_DEBUG=False.'
         )
     if not allowed_hosts or '*' in allowed_hosts:
         raise ImproperlyConfigured(

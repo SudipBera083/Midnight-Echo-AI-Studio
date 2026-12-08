@@ -36,6 +36,9 @@ services:
       - core/.env
     environment:
       DJANGO_DEBUG: ${DJANGO_DEBUG:-False}
+      DJANGO_USE_HTTPS: ${DJANGO_USE_HTTPS:-False}
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:-}
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1,web}
       DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-midnight_echo}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-midnight_echo}}
       CELERY_BROKER_URL: redis://redis:6379/0
       CELERY_RESULT_BACKEND: redis://redis:6379/1
@@ -66,6 +69,9 @@ services:
       - core/.env
     environment:
       DJANGO_DEBUG: ${DJANGO_DEBUG:-False}
+      DJANGO_USE_HTTPS: ${DJANGO_USE_HTTPS:-False}
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:-}
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1,web}
       DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-midnight_echo}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-midnight_echo}}
       CELERY_BROKER_URL: redis://redis:6379/0
       CELERY_RESULT_BACKEND: redis://redis:6379/1
@@ -89,6 +95,9 @@ services:
       - core/.env
     environment:
       DJANGO_DEBUG: ${DJANGO_DEBUG:-False}
+      DJANGO_USE_HTTPS: ${DJANGO_USE_HTTPS:-False}
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:-}
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1,web}
       DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-midnight_echo}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-midnight_echo}}
       CELERY_BROKER_URL: redis://redis:6379/0
       CELERY_RESULT_BACKEND: redis://redis:6379/1
@@ -106,6 +115,8 @@ services:
       context: .
       dockerfile: frontend/Dockerfile
     restart: unless-stopped
+    volumes:
+      - media_data:/app/media:ro
     ports:
       - "80:80"
     depends_on:

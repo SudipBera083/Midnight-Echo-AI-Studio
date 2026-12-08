@@ -19,6 +19,8 @@ env/
 # SQLite Databases
 *.sqlite3
 *.db
+*.dump
+backups/
 
 # Local Media & Generated Artifacts
 media/
