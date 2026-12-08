@@ -12,6 +12,7 @@ https://docs.djangoproject.com/en/6.1/ref/settings/
 
 import os
 from pathlib import Path
+from django.core.exceptions import ImproperlyConfigured
 import dj_database_url
 from dotenv import load_dotenv
 
@@ -39,6 +40,33 @@ ALLOWED_HOSTS = [
     for h in os.getenv('DJANGO_ALLOWED_HOSTS', 'localhost,127.0.0.1').split(',')
     if h.strip()
 ]
+
+
+def validate_production_settings(
+    *,
+    debug: bool,
+    secret_key: str,
+    allowed_hosts: list[str],
+) -> None:
+    """Fail fast on unsafe configuration when DEBUG is False."""
+    if debug:
+        return
+    if (
+        not secret_key
+        or secret_key.startswith('django-insecure-')
+        or secret_key == 'change-me-in-production'
+        or len(secret_key) < 32
+    ):
+        raise ImproperlyConfigured(
+            'DJANGO_SECRET_KEY must be set to a strong (>=32 char) non-default secret when DJANGO_DEBUG=False.'
+        )
+    if not allowed_hosts or '*' in allowed_hosts:
+        raise ImproperlyConfigured(
+            'DJANGO_ALLOWED_HOSTS must list explicit hostnames (wildcards prohibited) when DJANGO_DEBUG=False.'
+        )
+
+
+validate_production_settings(debug=DEBUG, secret_key=SECRET_KEY, allowed_hosts=ALLOWED_HOSTS)
 
 
 # Application definition
@@ -93,7 +121,8 @@ WSGI_APPLICATION = 'config.wsgi.application'
 DATABASES = {
     'default': dj_database_url.config(
         default=f"sqlite:///{BASE_DIR / 'db.sqlite3'}",
-        conn_max_age=600,
+        conn_max_age=int(os.getenv('DB_CONN_MAX_AGE', '600')),
+        conn_health_checks=True,
     )
 }
 
@@ -133,10 +162,29 @@ USE_TZ = True
 # https://docs.djangoproject.com/en/6.1/howto/static-files/
 
 STATIC_URL = 'static/'
+STATIC_ROOT = Path(os.getenv('DJANGO_STATIC_ROOT', str(BASE_DIR / 'staticfiles')))
 
 STATICFILES_DIRS = [
     BASE_DIR / 'static',
 ]
+
+# HTTPS, Proxy & Cookie Security
+USE_HTTPS = os.getenv('DJANGO_USE_HTTPS', 'False' if DEBUG else 'True').lower() in ('1', 'true', 'yes')
+SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+SECURE_SSL_REDIRECT = os.getenv(
+    'DJANGO_SECURE_SSL_REDIRECT',
+    'True' if (not DEBUG and USE_HTTPS) else 'False',
+).lower() in ('1', 'true', 'yes')
+SESSION_COOKIE_SECURE = not DEBUG and USE_HTTPS
+CSRF_COOKIE_SECURE = not DEBUG and USE_HTTPS
+SESSION_COOKIE_HTTPONLY = True
+SECURE_CONTENT_TYPE_NOSNIFF = True
+X_FRAME_OPTIONS = 'DENY'
+SECURE_HSTS_SECONDS = int(
+    os.getenv('DJANGO_SECURE_HSTS_SECONDS', '31536000' if (not DEBUG and USE_HTTPS) else '0')
+)
+SECURE_HSTS_INCLUDE_SUBDOMAINS = not DEBUG and USE_HTTPS
+SECURE_HSTS_PRELOAD = not DEBUG and USE_HTTPS
 
 
 MEDIA_URL = '/media/'
@@ -180,12 +228,41 @@ CELERY_TASK_TRACK_STARTED = True
 CELERY_TASK_TIME_LIMIT = int(os.getenv('CELERY_TASK_TIME_LIMIT', '900'))
 CELERY_TASK_SOFT_TIME_LIMIT = int(os.getenv('CELERY_TASK_SOFT_TIME_LIMIT', '840'))
 CELERY_TASK_ALWAYS_EAGER = os.getenv('CELERY_TASK_ALWAYS_EAGER', 'False').lower() in ('1', 'true', 'yes')
+CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
+CELERY_BROKER_TRANSPORT_OPTIONS = {
+    'socket_connect_timeout': int(os.getenv('REDIS_SOCKET_TIMEOUT', '5')),
+    'socket_timeout': int(os.getenv('REDIS_SOCKET_TIMEOUT', '5')),
+    'visibility_timeout': int(os.getenv('CELERY_VISIBILITY_TIMEOUT', '3600')),
+}
+CELERY_TASK_ACKS_LATE = True
+CELERY_TASK_REJECT_ON_WORKER_LOST = True
+CELERY_WORKER_PREFETCH_MULTIPLIER = int(os.getenv('CELERY_WORKER_PREFETCH_MULTIPLIER', '1'))
+CELERY_WORKER_CONCURRENCY = int(os.getenv('CELERY_WORKER_CONCURRENCY', '2'))
+
+if os.getenv('DJANGO_USE_REDIS_CACHE', 'False').lower() in ('1', 'true', 'yes'):
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+            'LOCATION': os.getenv('REDIS_CACHE_URL', CELERY_BROKER_URL),
+        }
+    }
 CELERY_BEAT_SCHEDULE = {
     'daily-youtube-analytics-sync': {
         'task': 'studio.sync_channel_analytics',
         'schedule': 86400.0,
     },
+    'periodic-provider-health-check': {
+        'task': 'studio.run_provider_health_checks',
+        'schedule': float(os.getenv('PROVIDER_HEALTH_CHECK_INTERVAL_SECONDS', '300')),
+    },
+    'periodic-system-monitoring': {
+        'task': 'studio.run_system_monitoring',
+        'schedule': float(os.getenv('SYSTEM_MONITORING_INTERVAL_SECONDS', '120')),
+    },
 }
+
+PROVIDER_HEALTH_TIMEOUT_SECONDS = int(os.getenv('PROVIDER_HEALTH_TIMEOUT_SECONDS', '5'))
+PROVIDER_HEALTH_HISTORY_RETENTION = int(os.getenv('PROVIDER_HEALTH_HISTORY_RETENTION', '100'))
 
 # Ollama (Local Qwen3)
 OLLAMA_BASE_URL = os.getenv('OLLAMA_BASE_URL', 'http://127.0.0.1:11434')

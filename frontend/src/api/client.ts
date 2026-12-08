@@ -7,12 +7,24 @@ import type {
   AnalyticsVideoRow,
   AudioComparisonEntry,
   AudioValidation,
+  CommandCenterActivityItem,
+  CommandCenterApprovals,
+  CommandCenterAssets,
+  CommandCenterProjectItem,
+  CommandCenterSummary,
   LyricsValidation,
   LyricsVersion,
+  MonitoringExecutionItem,
+  MonitoringIncident,
+  MonitoringReliability,
+  MonitoringSummary,
   MusicGeneration,
   OverviewResponse,
   ProductionProject,
   ProviderConfiguration,
+  ProviderHealthEntry,
+  ProviderHealthHistoryRecord,
+  ProvidersHealthSummary,
   PublishingJob,
   PublishingPreview,
   ResearchReport,
@@ -26,7 +38,7 @@ import type {
   YouTubeConnectionStatus,
 } from '../types/studio';
 
-const API_BASE = '/api/v1';
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || '/api/v1').replace(/\/$/, '');
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${API_BASE}${path}`, {
@@ -39,6 +51,16 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
+    if (response.status === 401) {
+      throw new Error(
+        body.detail || 'Authentication required (HTTP 401). Please sign in as an authorized operator.'
+      );
+    }
+    if (response.status === 403) {
+      throw new Error(
+        body.detail || 'Permission denied (HTTP 403). Staff/operator privileges are required.'
+      );
+    }
     throw new Error(body.detail || `Request failed with status ${response.status}`);
   }
   return response.json() as Promise<T>;
@@ -313,6 +335,85 @@ export const studioApi = {
   generateAnalyticsInsights: () =>
     request<{ success: boolean; output: Record<string, unknown> }>(
       '/analytics/generate-insights/',
+      { method: 'POST' }
+    ),
+  getProvidersHealth: () => request<ProvidersHealthSummary>('/providers/health/'),
+  checkProviderHealth: (providerId?: string) =>
+    request<ProvidersHealthSummary | ProviderHealthEntry>('/providers/health/check/', {
+      method: 'POST',
+      body: JSON.stringify(providerId ? { provider_id: providerId } : {}),
+    }),
+  getProviderHealthHistory: (providerId?: string) =>
+    request<{ history: ProviderHealthHistoryRecord[] }>(
+      `/providers/health/history/${providerId ? `?provider_id=${providerId}` : ''}`
+    ).then((r) => r.history),
+  getCommandCenterSummary: () => request<CommandCenterSummary>('/command-center/summary/'),
+  getCommandCenterProjects: (params?: {
+    search?: string;
+    status?: string;
+    sort?: string;
+    page?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.search) qs.set('search', params.search);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.sort) qs.set('sort', params.sort);
+    if (params?.page) qs.set('page', String(params.page));
+    const s = qs.toString();
+    return request<{ total: number; page: number; page_size: number; results: CommandCenterProjectItem[] }>(
+      `/command-center/projects/${s ? `?${s}` : ''}`
+    );
+  },
+  getCommandCenterApprovals: () => request<CommandCenterApprovals>('/command-center/approvals/'),
+  getCommandCenterAssets: () => request<CommandCenterAssets>('/command-center/assets/'),
+  getCommandCenterActivity: () =>
+    request<{ activity: CommandCenterActivityItem[] }>('/command-center/activity/').then(
+      (r) => r.activity
+    ),
+  getMonitoringSummary: () => request<MonitoringSummary>('/monitoring/summary/'),
+  runMonitoringNow: () =>
+    request<{ status: string; report: Record<string, unknown> }>('/monitoring/run/', {
+      method: 'POST',
+    }),
+  getMonitoringIncidents: (params?: { status?: string; severity?: string; page?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.status) qs.set('status', params.status);
+    if (params?.severity) qs.set('severity', params.severity);
+    if (params?.page) qs.set('page', String(params.page));
+    const s = qs.toString();
+    return request<{ total: number; page: number; page_size: number; results: MonitoringIncident[] }>(
+      `/monitoring/incidents/${s ? `?${s}` : ''}`
+    );
+  },
+  acknowledgeIncident: (incidentId: string, notes = '') =>
+    request<MonitoringIncident>(`/monitoring/incidents/${incidentId}/acknowledge/`, {
+      method: 'POST',
+      body: JSON.stringify({ notes }),
+    }),
+  resolveIncident: (incidentId: string, notes = '') =>
+    request<MonitoringIncident>(`/monitoring/incidents/${incidentId}/resolve/`, {
+      method: 'POST',
+      body: JSON.stringify({ notes }),
+    }),
+  getMonitoringExecutions: (params?: { status?: string; stage?: string; page?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.status) qs.set('status', params.status);
+    if (params?.stage) qs.set('stage', params.stage);
+    if (params?.page) qs.set('page', String(params.page));
+    const s = qs.toString();
+    return request<{ total: number; page: number; page_size: number; results: MonitoringExecutionItem[] }>(
+      `/monitoring/executions/${s ? `?${s}` : ''}`
+    );
+  },
+  getMonitoringReliability: () => request<MonitoringReliability>('/monitoring/reliability/'),
+  retryProjectMonitoring: (projectId: number) =>
+    request<{ success: boolean; error?: string; result?: Record<string, unknown> }>(
+      `/monitoring/projects/${projectId}/retry/`,
+      { method: 'POST', body: JSON.stringify({}) }
+    ),
+  resumeProjectMonitoring: (projectId: number) =>
+    request<{ success: boolean; error?: string; current_state?: string }>(
+      `/monitoring/projects/${projectId}/resume/`,
       { method: 'POST' }
     ),
 };

@@ -2,6 +2,7 @@ import uuid
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.db.models import Q
+from django.utils import timezone
 
 
 class PipelineState(models.TextChoices):
@@ -39,6 +40,16 @@ class ExecutionStatus(models.TextChoices):
     PAUSED = "PAUSED", "Paused"
     CANCELLED = "CANCELLED", "Cancelled"
     WAITING_FOR_USER = "WAITING_FOR_USER", "Waiting for User"
+
+
+class HealthStatus(models.TextChoices):
+    HEALTHY = "HEALTHY", "Healthy"
+    DEGRADED = "DEGRADED", "Degraded"
+    UNAVAILABLE = "UNAVAILABLE", "Unavailable"
+    NOT_CONFIGURED = "NOT_CONFIGURED", "Not Configured"
+    AUTHENTICATION_ERROR = "AUTHENTICATION_ERROR", "Authentication Error"
+    QUOTA_EXHAUSTED = "QUOTA_EXHAUSTED", "Quota Exhausted"
+    UNKNOWN = "UNKNOWN", "Unknown"
 
 
 class TimestampedModel(models.Model):
@@ -610,6 +621,30 @@ class ContentPerformanceProfile(TimestampedModel):
         ordering = ["-updated_at"]
 
 
+class ProviderHealthCheck(TimestampedModel):
+    """Persistent sanitized health-check snapshot for AI, YouTube, and infra providers."""
+
+    provider_id = models.CharField(max_length=64, db_index=True)
+    provider_name = models.CharField(max_length=120)
+    category = models.CharField(max_length=32, db_index=True)
+    status = models.CharField(max_length=32, choices=HealthStatus.choices, default=HealthStatus.UNKNOWN, db_index=True)
+    is_configured = models.BooleanField(default=False)
+    is_reachable = models.BooleanField(null=True, blank=True)
+    is_authenticated = models.BooleanField(null=True, blank=True)
+    check_type = models.CharField(max_length=16, default="LIVE")
+    latency_ms = models.FloatField(null=True, blank=True)
+    error_message = models.TextField(blank=True, default="")
+    remediation = models.TextField(blank=True, default="")
+    metadata = models.JSONField(default=dict, blank=True)
+    last_successful_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["provider_id", "created_at"]),
+        ]
+
+
 class AgentExecution(TimestampedModel):
     project = models.ForeignKey(
         ProductionProject, on_delete=models.CASCADE, null=True, blank=True, related_name="agent_executions"
@@ -672,3 +707,99 @@ class SystemSetting(TimestampedModel):
 
     class Meta:
         ordering = ["key"]
+
+
+class IncidentType(models.TextChoices):
+    STAGE_TIMEOUT = "STAGE_TIMEOUT", "Stage Timeout"
+    STUCK_PROJECT = "STUCK_PROJECT", "Stuck Project"
+    TASK_FAILURE = "TASK_FAILURE", "Task Failure"
+    TASK_DISPATCH_FAILURE = "TASK_DISPATCH_FAILURE", "Task Dispatch Failure"
+    RETRY_EXHAUSTED = "RETRY_EXHAUSTED", "Retry Exhausted"
+    PROVIDER_DEGRADATION = "PROVIDER_DEGRADATION", "Provider Degradation"
+    WORKER_UNAVAILABLE = "WORKER_UNAVAILABLE", "Worker Unavailable"
+    REDIS_UNAVAILABLE = "REDIS_UNAVAILABLE", "Redis Unavailable"
+    DATABASE_ERROR = "DATABASE_ERROR", "Database Error"
+    PIPELINE_FAILURE = "PIPELINE_FAILURE", "Pipeline Failure"
+
+
+class IncidentSeverity(models.TextChoices):
+    INFO = "INFO", "Info"
+    WARNING = "WARNING", "Warning"
+    ERROR = "ERROR", "Error"
+    CRITICAL = "CRITICAL", "Critical"
+
+
+class IncidentStatus(models.TextChoices):
+    OPEN = "OPEN", "Open"
+    ACKNOWLEDGED = "ACKNOWLEDGED", "Acknowledged"
+    RESOLVED = "RESOLVED", "Resolved"
+    SUPPRESSED = "SUPPRESSED", "Suppressed"
+
+
+class MonitoringIncident(TimestampedModel):
+    """Persistent, deduplicated operational incident detected by the monitoring engine."""
+
+    incident_id = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+    fingerprint = models.CharField(max_length=128, db_index=True)
+    project = models.ForeignKey(
+        ProductionProject, on_delete=models.CASCADE, null=True, blank=True, related_name="monitoring_incidents"
+    )
+    stage = models.CharField(max_length=40, blank=True, default="", db_index=True)
+    execution = models.ForeignKey(
+        AgentExecution, on_delete=models.SET_NULL, null=True, blank=True, related_name="monitoring_incidents"
+    )
+    task_id = models.CharField(max_length=255, blank=True, default="", db_index=True)
+    incident_type = models.CharField(max_length=40, choices=IncidentType.choices, db_index=True)
+    severity = models.CharField(
+        max_length=16, choices=IncidentSeverity.choices, default=IncidentSeverity.WARNING, db_index=True
+    )
+    status = models.CharField(
+        max_length=16, choices=IncidentStatus.choices, default=IncidentStatus.OPEN, db_index=True
+    )
+    title = models.CharField(max_length=255)
+    description = models.TextField(blank=True, default="")
+    sanitized_error = models.TextField(blank=True, default="")
+    detected_at = models.DateTimeField(default=timezone.now, db_index=True)
+    last_occurred_at = models.DateTimeField(default=timezone.now, db_index=True)
+    acknowledged_at = models.DateTimeField(null=True, blank=True)
+    acknowledged_by = models.CharField(max_length=150, blank=True, default="")
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    resolved_by = models.CharField(max_length=150, blank=True, default="")
+    resolution_notes = models.TextField(blank=True, default="")
+    occurrence_count = models.PositiveIntegerField(default=1)
+    metadata = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["-last_occurred_at", "-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["fingerprint"],
+                condition=Q(status__in=["OPEN", "ACKNOWLEDGED", "SUPPRESSED"]),
+                name="unique_active_incident_fingerprint",
+            )
+        ]
+        indexes = [
+            models.Index(fields=["status", "severity", "-last_occurred_at"]),
+            models.Index(fields=["project", "status"]),
+        ]
+
+
+class MonitoringAlert(TimestampedModel):
+    """Database-backed alert log with cooldown and channel abstraction."""
+
+    incident = models.ForeignKey(
+        MonitoringIncident, on_delete=models.CASCADE, null=True, blank=True, related_name="alerts"
+    )
+    channel = models.CharField(max_length=32, default="database", db_index=True)
+    severity = models.CharField(
+        max_length=16, choices=IncidentSeverity.choices, default=IncidentSeverity.WARNING
+    )
+    title = models.CharField(max_length=255)
+    message = models.TextField(blank=True, default="")
+    status = models.CharField(max_length=32, default="RECORDED", db_index=True)
+    cooldown_key = models.CharField(max_length=160, blank=True, default="", db_index=True)
+    delivered_at = models.DateTimeField(null=True, blank=True)
+    metadata = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]

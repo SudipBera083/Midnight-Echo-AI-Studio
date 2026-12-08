@@ -386,6 +386,166 @@ export interface AnalyticsSyncJob {
   created_at: string;
 }
 
+export interface ProviderHealthEntry {
+  provider_id: string;
+  provider_name: string;
+  category: 'ai' | 'youtube' | 'infrastructure' | string;
+  status:
+    | 'HEALTHY'
+    | 'DEGRADED'
+    | 'UNAVAILABLE'
+    | 'NOT_CONFIGURED'
+    | 'AUTHENTICATION_ERROR'
+    | 'QUOTA_EXHAUSTED'
+    | 'UNKNOWN'
+    | string;
+  is_configured: boolean;
+  is_reachable: boolean | null;
+  is_authenticated: boolean | null;
+  last_successful_check: string | null;
+  last_attempted_check: string;
+  latency_ms: number | null;
+  error_message: string;
+  check_type: 'LIVE' | 'MOCKED' | string;
+  remediation: string;
+  metadata: Record<string, unknown>;
+}
+
+export interface ProvidersHealthSummary {
+  overall_status: string;
+  summary: {
+    total: number;
+    healthy: number;
+    degraded: number;
+    unavailable: number;
+    not_configured: number;
+    authentication_error: number;
+    quota_exhausted: number;
+    unknown: number;
+  };
+  providers: ProviderHealthEntry[];
+  checked_at: string;
+}
+
+export interface ProviderHealthHistoryRecord {
+  id: number;
+  provider_id: string;
+  provider_name: string;
+  category: string;
+  status: string;
+  check_type: string;
+  latency_ms: number | null;
+  error_message: string;
+  created_at: string;
+}
+
+export interface CommandCenterSummary {
+  executive: {
+    total_projects: number;
+    active_projects: number;
+    completed_projects: number;
+    failed_projects: number;
+    waiting_for_user_projects: number;
+    paused_projects: number;
+    songs_generated: number;
+    audio_validations_completed: number;
+    videos_generated: number;
+    thumbnails_generated: number;
+    scheduled_uploads: number;
+    published_videos: number;
+  };
+  publishing: {
+    draft_videos: number;
+    approved_videos: number;
+    scheduled_videos: number;
+    published_videos: number;
+    failed_publishing_jobs: number;
+    latest_publishing_activity: Record<string, unknown>[];
+  };
+  analytics: {
+    metrics: {
+      views: number | null;
+      watch_time_minutes: number | null;
+      subscribers_gained: number | null;
+      likes: number | null;
+      comments: number | null;
+    };
+    last_successful_sync_at: string | null;
+    top_videos: { id: number; title: string; youtube_video_id: string; content_format: string; views: number | null }[];
+  };
+  provider_health: {
+    total: number;
+    healthy: number;
+    degraded: number;
+    unavailable: number;
+    not_configured: number;
+    last_checked_at: string | null;
+    overall_status: string;
+  };
+  pipeline_stages: string[];
+}
+
+export interface CommandCenterProjectItem extends ProductionProject {
+  progress_percent: number;
+  publishing_status: string;
+  last_activity_at: string;
+  stage_details: Record<
+    string,
+    {
+      status: string;
+      started_at: string | null;
+      completed_at: string | null;
+      duration_seconds: number | null;
+      error_message: string;
+      failure_category: string;
+    }
+  >;
+}
+
+export interface CommandCenterApprovals {
+  total_pending: number;
+  lyrics_awaiting_approval: { id: number; project_id: number; project_title: string; version: number }[];
+  music_awaiting_approval: { id: number; project_id: number; project_title: string; version: number }[];
+  video_awaiting_approval: { id: number; project_id: number; project_title: string; version: number }[];
+  thumbnails_awaiting_selection: { id: number; project_id: number; project_title: string; version: number }[];
+  seo_awaiting_approval: { id: number; project_id: number; project_title: string; youtube_title: string }[];
+  publishing_awaiting_approval: { id: number; project_id: number; project_title: string; visibility: string }[];
+  projects_waiting_for_user: { id: number; title: string; previous_state: string; reason: string }[];
+}
+
+export interface CommandCenterAssets {
+  counts: {
+    lyrics_versions: number;
+    audio_files: number;
+    storyboards: number;
+    video_scenes: number;
+    final_videos: number;
+    thumbnails: number;
+    seo_entries: number;
+  };
+  assets: {
+    asset_type: string;
+    id: number;
+    project_id: number;
+    project_title: string;
+    version: number;
+    status: string;
+    validation_status: string;
+    file_available: boolean;
+    created_at: string;
+  }[];
+}
+
+export interface CommandCenterActivityItem {
+  event_type: string;
+  title: string;
+  status: string;
+  project_id: number | null;
+  project_title: string | null;
+  detail: string;
+  timestamp: string;
+}
+
 export interface ResearchReport {
   id: number;
   project: number;
@@ -472,4 +632,106 @@ export interface ProviderConfiguration {
   daily_quota_limit: number;
   usage_today: number;
   estimated_cost_usd: string;
+}
+
+export interface MonitoringSummary {
+  overall_status: 'HEALTHY' | 'WARNING' | 'CRITICAL' | string;
+  incidents: {
+    open: number;
+    acknowledged: number;
+    resolved: number;
+    critical: number;
+    error: number;
+  };
+  executions: {
+    active: number;
+    failed: number;
+    retry_exhausted: number;
+    stuck_stages: number;
+    pending_approvals: number;
+  };
+  system: {
+    database_available: boolean;
+    worker_status: string;
+    workers: string[];
+    beat_configured: boolean;
+    beat_schedules: string[];
+  };
+  recent_alerts: {
+    id: number;
+    incident_id: string | null;
+    channel: string;
+    severity: string;
+    title: string;
+    status: string;
+    created_at: string;
+  }[];
+}
+
+export interface MonitoringIncident {
+  id: number;
+  incident_id: string;
+  fingerprint: string;
+  project: number | null;
+  project_title: string | null;
+  stage: string;
+  execution: number | null;
+  task_id: string;
+  incident_type: string;
+  severity: 'INFO' | 'WARNING' | 'ERROR' | 'CRITICAL' | string;
+  status: 'OPEN' | 'ACKNOWLEDGED' | 'RESOLVED' | 'SUPPRESSED' | string;
+  title: string;
+  description: string;
+  sanitized_error: string;
+  detected_at: string;
+  last_occurred_at: string;
+  acknowledged_at: string | null;
+  acknowledged_by: string;
+  resolved_at: string | null;
+  resolved_by: string;
+  resolution_notes: string;
+  occurrence_count: number;
+  metadata: Record<string, unknown>;
+}
+
+export interface MonitoringExecutionItem {
+  id: number;
+  project_id: number | null;
+  project_title: string | null;
+  agent_name: string;
+  stage: string;
+  status: string;
+  celery_task_id: string;
+  started_at: string | null;
+  completed_at: string | null;
+  duration_seconds: number | null;
+  retry_count: number;
+  failure_category: string;
+  error_summary: string;
+  created_at: string;
+}
+
+export interface MonitoringReliability {
+  total_executions: number;
+  successful_executions: number;
+  failed_executions: number;
+  running_executions: number;
+  retryable_failures: number;
+  terminal_failures: number;
+  average_execution_duration_seconds: number | null;
+  success_rate_percent: number | null;
+  stage_failure_rate_percent: number | null;
+  retry_rate_percent: number | null;
+  stuck_project_count: number;
+  pending_approval_count: number;
+  task_dispatch_failure_count: number;
+  stage_reliability: {
+    stage: string;
+    total: number;
+    completed: number;
+    failed: number;
+    running: number;
+    failure_rate_percent: number | null;
+    timeout_threshold_seconds: number;
+  }[];
 }

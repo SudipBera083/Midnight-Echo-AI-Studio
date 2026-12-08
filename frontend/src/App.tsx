@@ -3,8 +3,10 @@ import { Layout } from './components/Layout';
 import { AgentMonitorPage } from './pages/AgentMonitorPage';
 import { AudioValidationPage } from './pages/AudioValidationPage';
 import { LyricsStudioPage } from './pages/LyricsStudioPage';
+import { MonitoringPage } from './pages/MonitoringPage';
 import { MusicProductionPage } from './pages/MusicProductionPage';
 import { OverviewPage } from './pages/OverviewPage';
+import { ProviderHealthPage } from './pages/ProviderHealthPage';
 import { PublishingCalendarPage } from './pages/PublishingCalendarPage';
 import { ResearchPage } from './pages/ResearchPage';
 import { SEOStudioPage } from './pages/SEOStudioPage';
@@ -33,6 +35,8 @@ export function App() {
           <Route path="/publishing" element={<PublishingCalendarPage />} />
           <Route path="/analytics" element={<YouTubeAnalyticsPage />} />
           <Route path="/agents" element={<AgentMonitorPage />} />
+          <Route path="/monitoring" element={<MonitoringPage />} />
+          <Route path="/provider-health" element={<ProviderHealthPage />} />
           <Route path="/settings" element={<SettingsPage />} />
         </Routes>
       </Layout>

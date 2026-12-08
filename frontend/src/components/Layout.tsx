@@ -9,12 +9,14 @@ import {
   Clapperboard,
   Disc3,
   FileText,
+  HeartPulse,
   Image,
   LayoutDashboard,
   Lightbulb,
   Menu,
   Search,
   Settings,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   X,
@@ -34,6 +36,8 @@ const NAV_ITEMS = [
   { to: '/publishing', label: 'Publishing Calendar', icon: Calendar },
   { to: '/analytics', label: 'YouTube Analytics', icon: BarChart3 },
   { to: '/agents', label: 'Agent Monitor', icon: Bot },
+  { to: '/monitoring', label: 'Monitoring', icon: ShieldAlert },
+  { to: '/provider-health', label: 'Provider Health', icon: HeartPulse },
   { to: '/settings', label: 'Settings', icon: Settings },
 ];
 

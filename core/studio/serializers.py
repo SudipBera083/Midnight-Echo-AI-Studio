@@ -13,6 +13,7 @@ from .models import (
     MusicGeneration,
     ProductionProject,
     ProviderConfiguration,
+    ProviderHealthCheck,
     PublishingJob,
     ResearchReport,
     SEOData,
@@ -166,6 +167,12 @@ class AgentExecutionSerializer(serializers.ModelSerializer):
 class ProviderConfigurationSerializer(serializers.ModelSerializer):
     class Meta:
         model = ProviderConfiguration
+        fields = "__all__"
+
+
+class ProviderHealthCheckSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ProviderHealthCheck
         fields = "__all__"
 
 
