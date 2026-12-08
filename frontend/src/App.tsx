@@ -1,0 +1,43 @@
+import { BrowserRouter, Route, Routes } from 'react-router-dom';
+import { Layout } from './components/Layout';
+import { AgentMonitorPage } from './pages/AgentMonitorPage';
+import { AudioValidationPage } from './pages/AudioValidationPage';
+import { LyricsStudioPage } from './pages/LyricsStudioPage';
+import { MusicProductionPage } from './pages/MusicProductionPage';
+import { OverviewPage } from './pages/OverviewPage';
+import { PublishingCalendarPage } from './pages/PublishingCalendarPage';
+import { ResearchPage } from './pages/ResearchPage';
+import { SEOStudioPage } from './pages/SEOStudioPage';
+import { SettingsPage } from './pages/SettingsPage';
+import { SongIdeasPage } from './pages/SongIdeasPage';
+import { ThumbnailStudioPage } from './pages/ThumbnailStudioPage';
+import { VideoProductionPage } from './pages/VideoProductionPage';
+import { VideoValidationPage } from './pages/VideoValidationPage';
+import { YouTubeAnalyticsPage } from './pages/YouTubeAnalyticsPage';
+
+export function App() {
+  return (
+    <BrowserRouter>
+      <Layout>
+        <Routes>
+          <Route path="/" element={<OverviewPage />} />
+          <Route path="/research" element={<ResearchPage />} />
+          <Route path="/ideas" element={<SongIdeasPage />} />
+          <Route path="/lyrics" element={<LyricsStudioPage />} />
+          <Route path="/music" element={<MusicProductionPage />} />
+          <Route path="/audio-validation" element={<AudioValidationPage />} />
+          <Route path="/video" element={<VideoProductionPage />} />
+          <Route path="/video-validation" element={<VideoValidationPage />} />
+          <Route path="/thumbnails" element={<ThumbnailStudioPage />} />
+          <Route path="/seo" element={<SEOStudioPage />} />
+          <Route path="/publishing" element={<PublishingCalendarPage />} />
+          <Route path="/analytics" element={<YouTubeAnalyticsPage />} />
+          <Route path="/agents" element={<AgentMonitorPage />} />
+          <Route path="/settings" element={<SettingsPage />} />
+        </Routes>
+      </Layout>
+    </BrowserRouter>
+  );
+}
+
+export default App;

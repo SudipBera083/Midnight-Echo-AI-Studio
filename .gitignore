@@ -1,29 +1,38 @@
-# Python
+# Python & Virtual Environments
 __pycache__/
 *.py[cod]
 *.pyo
-
-# Virtual Environment
+.pytest_cache/
 venv/
-env/
 .venv/
+env/
 
-# Environment variables
+# Environment & Secrets
 .env
 .env.*
 !.env.example
+*client_secret*.json
+*credentials*.json
+*.pem
+*.key
 
-# Django
-db.sqlite3
+# SQLite Databases
+*.sqlite3
+*.db
+
+# Local Media & Generated Artifacts
+media/
 staticfiles/
 
-# IDE
-.vscode/
-.idea/
+# Node / Frontend
+node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
 
-# OS
+# Logs & OS / IDE
+*.log
 .DS_Store
 Thumbs.db
-
-# Logs
-*.log
+.vscode/
+.idea/
