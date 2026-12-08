@@ -247,6 +247,10 @@ if os.getenv('DJANGO_USE_REDIS_CACHE', 'False').lower() in ('1', 'true', 'yes'):
         }
     }
 CELERY_BEAT_SCHEDULE = {
+    'celery-beat-heartbeat': {
+        'task': 'studio.beat_heartbeat',
+        'schedule': float(os.getenv('BEAT_HEARTBEAT_INTERVAL_SECONDS', '60')),
+    },
     'daily-youtube-analytics-sync': {
         'task': 'studio.sync_channel_analytics',
         'schedule': 86400.0,
@@ -358,8 +362,27 @@ LOGGING = {
 # Email
 # https://docs.djangoproject.com/en/6.1/topics/email/#topic-email-configuration
 
+_email_backend = os.getenv(
+    'DJANGO_EMAIL_BACKEND',
+    'django.core.mail.backends.console.EmailBackend',
+)
+
+_default_mailer = {
+    'BACKEND': _email_backend,
+}
+if _email_backend == 'django.core.mail.backends.smtp.EmailBackend':
+    _email_use_tls = os.getenv('EMAIL_USE_TLS', 'True').lower() in ('1', 'true', 'yes')
+    _email_use_ssl = os.getenv('EMAIL_USE_SSL', 'False').lower() in ('1', 'true', 'yes')
+    _email_port_raw = os.getenv('EMAIL_PORT', '').strip()
+    _default_mailer['OPTIONS'] = {
+        'host': os.getenv('EMAIL_HOST', '').strip() or 'localhost',
+        'port': int(_email_port_raw) if _email_port_raw else (465 if _email_use_ssl else 587 if _email_use_tls else 25),
+        'username': os.getenv('EMAIL_HOST_USER', '').strip() or None,
+        'password': os.getenv('EMAIL_HOST_PASSWORD', '').strip() or None,
+        'use_tls': _email_use_tls,
+        'use_ssl': _email_use_ssl,
+    }
+
 MAILERS = {
-    'default': {
-        'BACKEND': 'django.core.mail.backends.console.EmailBackend',
-    },
+    'default': _default_mailer,
 }

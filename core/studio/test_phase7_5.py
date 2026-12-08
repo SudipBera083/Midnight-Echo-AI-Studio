@@ -128,6 +128,17 @@ class ProviderHealthCenterEngineTests(TestCase):
         res_cel_ok = check_provider_health("celery_workers", persist=False)
         self.assertEqual(res_cel_ok.status, HealthStatus.HEALTHY)
 
+        # Beat: Redis online, no heartbeat yet -> UNKNOWN (must not falsely report HEALTHY)
+        mock_redis.get.return_value = None
+        res_beat_unknown = check_provider_health("celery_beat", persist=False)
+        self.assertEqual(res_beat_unknown.status, HealthStatus.UNKNOWN)
+
+        # Beat: Redis online, recent heartbeat -> HEALTHY
+        mock_redis.get.return_value = b"2026-12-09T00:00:00+00:00"
+        res_beat_ok = check_provider_health("celery_beat", persist=False)
+        self.assertEqual(res_beat_ok.status, HealthStatus.HEALTHY)
+        self.assertEqual(res_beat_ok.metadata["last_heartbeat"], "2026-12-09T00:00:00+00:00")
+
     def test_concurrent_lock_and_history_retention(self):
         lock_key = "midnight_echo:health_lock:database"
         cache.set(lock_key, "1", timeout=30)

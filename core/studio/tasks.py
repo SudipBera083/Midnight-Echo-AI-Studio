@@ -57,6 +57,31 @@ def health_ping_task(self, message: str = "ping") -> dict:
     }
 
 
+BEAT_HEARTBEAT_REDIS_KEY = "midnight_echo:celery_beat:heartbeat"
+
+
+@shared_task(bind=True, name="studio.beat_heartbeat")
+def beat_heartbeat_task(self) -> dict:
+    """Record a TTL-backed liveness timestamp in Redis when dispatched by Celery Beat."""
+    import os
+    import redis as redis_lib
+    from django.conf import settings
+
+    now_iso = timezone.now().isoformat()
+    ttl_seconds = int(os.getenv("BEAT_HEARTBEAT_TTL_SECONDS", "180"))
+    try:
+        client = redis_lib.Redis.from_url(
+            settings.CELERY_BROKER_URL,
+            socket_connect_timeout=2,
+            socket_timeout=2,
+        )
+        client.set(BEAT_HEARTBEAT_REDIS_KEY, now_iso, ex=ttl_seconds)
+    except Exception as exc:
+        logger.warning("Failed to record Celery Beat heartbeat in Redis: %s", exc)
+        return {"status": "degraded", "timestamp": now_iso}
+    return {"status": "ok", "timestamp": now_iso}
+
+
 @shared_task(
     bind=True,
     name="studio.run_pipeline_stage",

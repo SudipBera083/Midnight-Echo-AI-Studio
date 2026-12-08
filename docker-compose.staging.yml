@@ -1,0 +1,166 @@
+name: midnight-echo-staging
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-midnight_echo_staging}
+      POSTGRES_USER: ${POSTGRES_USER:-midnight_echo_staging}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env.staging}
+    volumes:
+      - staging_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-midnight_echo_staging} -d ${POSTGRES_DB:-midnight_echo_staging}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - staging_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  web:
+    build:
+      context: .
+      dockerfile: core/Dockerfile
+    restart: unless-stopped
+    stop_grace_period: 30s
+    command: ["sh", "-c", "python manage.py collectstatic --noinput && exec gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 1 --timeout 120"]
+    env_file:
+      - path: .env.staging
+        required: false
+    environment:
+      DJANGO_DEBUG: "False"
+      DJANGO_USE_HTTPS: "False"
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?DJANGO_SECRET_KEY must be set in .env.staging}
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1,web}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://127.0.0.1:8080,http://localhost:8080}
+      CSRF_TRUSTED_ORIGINS: ${CSRF_TRUSTED_ORIGINS:-http://127.0.0.1:8080,http://localhost:8080}
+      DATABASE_URL: postgres://${POSTGRES_USER:-midnight_echo_staging}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-midnight_echo_staging}
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      MEDIA_ROOT: /app/media
+      LYRIA_ENABLED: "false"
+      VEO_ENABLED: "false"
+      IMAGE_GEN_ENABLED: "false"
+      YOUTUBE_API_KEY: ""
+      YOUTUBE_OAUTH_CLIENT_SECRETS_FILE: ""
+      DJANGO_EMAIL_BACKEND: ${DJANGO_EMAIL_BACKEND:-django.core.mail.backends.smtp.EmailBackend}
+      DJANGO_STATIC_ROOT: /app/core/staticfiles
+    volumes:
+      - staging_media_data:/app/media
+      - staging_static_data:/app/core/staticfiles
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/api/v1/monitoring/summary/ || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  worker:
+    build:
+      context: .
+      dockerfile: core/Dockerfile
+    restart: unless-stopped
+    stop_grace_period: 60s
+    command: ["celery", "-A", "config", "worker", "-l", "INFO", "--concurrency=1", "--prefetch-multiplier=1"]
+    env_file:
+      - path: .env.staging
+        required: false
+    environment:
+      DJANGO_DEBUG: "False"
+      DJANGO_USE_HTTPS: "False"
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?DJANGO_SECRET_KEY must be set in .env.staging}
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1,web}
+      DATABASE_URL: postgres://${POSTGRES_USER:-midnight_echo_staging}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-midnight_echo_staging}
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      CELERY_WORKER_CONCURRENCY: "1"
+      CELERY_WORKER_PREFETCH_MULTIPLIER: "1"
+      MEDIA_ROOT: /app/media
+      LYRIA_ENABLED: "false"
+      VEO_ENABLED: "false"
+      IMAGE_GEN_ENABLED: "false"
+      YOUTUBE_API_KEY: ""
+      YOUTUBE_OAUTH_CLIENT_SECRETS_FILE: ""
+      DJANGO_EMAIL_BACKEND: ${DJANGO_EMAIL_BACKEND:-django.core.mail.backends.smtp.EmailBackend}
+    volumes:
+      - staging_media_data:/app/media
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  beat:
+    build:
+      context: .
+      dockerfile: core/Dockerfile
+    restart: unless-stopped
+    stop_grace_period: 30s
+    command: ["celery", "-A", "config", "beat", "-l", "INFO"]
+    env_file:
+      - path: .env.staging
+        required: false
+    environment:
+      DJANGO_DEBUG: "False"
+      DJANGO_USE_HTTPS: "False"
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?DJANGO_SECRET_KEY must be set in .env.staging}
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1,web}
+      DATABASE_URL: postgres://${POSTGRES_USER:-midnight_echo_staging}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-midnight_echo_staging}
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      MEDIA_ROOT: /app/media
+      LYRIA_ENABLED: "false"
+      VEO_ENABLED: "false"
+      IMAGE_GEN_ENABLED: "false"
+      YOUTUBE_API_KEY: ""
+      YOUTUBE_OAUTH_CLIENT_SECRETS_FILE: ""
+      DJANGO_EMAIL_BACKEND: ${DJANGO_EMAIL_BACKEND:-django.core.mail.backends.smtp.EmailBackend}
+    volumes:
+      - staging_media_data:/app/media
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    restart: unless-stopped
+    volumes:
+      - staging_media_data:/app/media:ro
+      - staging_static_data:/app/static:ro
+      - ./frontend/nginx.staging.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "127.0.0.1:8080:80"
+    depends_on:
+      web:
+        condition: service_healthy
+
+volumes:
+  staging_postgres_data:
+    name: midnight_echo_staging_postgres_data
+  staging_redis_data:
+    name: midnight_echo_staging_redis_data
+  staging_media_data:
+    name: midnight_echo_staging_media_data
+  staging_static_data:
+    name: midnight_echo_staging_static_data

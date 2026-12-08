@@ -484,8 +484,15 @@ def _check_celery_beat(timeout: int) -> dict[str, Any]:
             "remediation": "Configure periodic tasks in CELERY_BEAT_SCHEDULE.",
             "metadata": {},
         }
-    redis_res = _check_redis(timeout)
-    if redis_res["status"] != HealthStatus.HEALTHY:
+    try:
+        client = redis_lib.Redis.from_url(
+            settings.CELERY_BROKER_URL,
+            socket_connect_timeout=timeout,
+            socket_timeout=timeout,
+        )
+        client.ping()
+        raw_hb = client.get("midnight_echo:celery_beat:heartbeat")
+    except Exception:
         return {
             "status": HealthStatus.DEGRADED,
             "is_configured": True,
@@ -495,13 +502,29 @@ def _check_celery_beat(timeout: int) -> dict[str, Any]:
             "remediation": "Start Redis and run: celery -A config beat -l info",
             "metadata": {"scheduled_tasks": list(schedule.keys())},
         }
+
+    if isinstance(raw_hb, (bytes, str)) and raw_hb:
+        last_hb = raw_hb.decode("utf-8", errors="replace") if isinstance(raw_hb, bytes) else raw_hb
+        return {
+            "status": HealthStatus.HEALTHY,
+            "is_configured": True,
+            "is_reachable": True,
+            "is_authenticated": None,
+            "error_message": "",
+            "remediation": "",
+            "metadata": {
+                "scheduled_tasks": list(schedule.keys()),
+                "last_heartbeat": last_hb,
+            },
+        }
+
     return {
         "status": HealthStatus.UNKNOWN,
         "is_configured": True,
         "is_reachable": None,
         "is_authenticated": None,
-        "error_message": "Beat schedule and Redis broker are ready; live Beat process heartbeat cannot be verified without a running scheduler.",
-        "remediation": "Run: celery -A config beat -l info",
+        "error_message": "Beat schedule and Redis broker are ready, but no recent Beat heartbeat was recorded within the TTL window.",
+        "remediation": "Verify celery -A config beat is running and dispatching studio.beat_heartbeat.",
         "metadata": {"scheduled_tasks": list(schedule.keys())},
     }
 
