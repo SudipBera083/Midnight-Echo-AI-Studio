@@ -68,6 +68,7 @@ from .models import (
     VideoValidation,
     YouTubeVideo,
 )
+from .orchestrator import ProductionOrchestrator
 from .serializers import (
     AgentExecutionSerializer,
     AnalyticsInsightSerializer,
@@ -97,6 +98,7 @@ from .state_machine import (
     ORDERED_PIPELINE_STAGES,
     InvalidTransitionError,
     PrerequisiteGateError,
+    check_prerequisite_gate,
     get_next_stage,
     transition_project,
 )
@@ -192,6 +194,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-music")
     def generate_music(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.MUSIC_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         agent = MusicProductionAgent()
         result = agent.execute_with_tracking(
@@ -258,6 +263,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-storyboard")
     def generate_storyboard(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.VIDEO_STORYBOARD)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = VideoDirectorAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.VIDEO_STORYBOARD, input_payload=data)
@@ -273,6 +281,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-thumbnails")
     def generate_thumbnails(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.THUMBNAIL_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = ThumbnailAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.THUMBNAIL_GENERATION, input_payload=data)
@@ -291,6 +302,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-seo")
     def generate_seo(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.SEO_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = SEOAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.SEO_GENERATION, input_payload=data)
@@ -389,6 +403,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="publish")
     def publish_video(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.YOUTUBE_UPLOAD)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = PublishingAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.YOUTUBE_UPLOAD, input_payload=data)
@@ -405,9 +422,30 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
             status=code,
         )
 
+    @action(detail=True, methods=["post"], url_path="orchestrate")
+    def orchestrate(self, request, pk=None):
+        project = self.get_object()
+        data = request.data if isinstance(request.data, dict) else {}
+        orchestrator = ProductionOrchestrator()
+        if data.get("advance", True):
+            res = orchestrator.advance_pipeline(project, payload=data)
+        else:
+            res = orchestrator.execute_stage(
+                project, stage=data.get("stage"), payload=data, force=bool(data.get("force", False))
+            )
+        http_status = (
+            status.HTTP_200_OK
+            if res.status in ("COMPLETED", "WAITING_FOR_USER", "skipped")
+            else status.HTTP_400_BAD_REQUEST
+        )
+        return Response(res.to_dict(), status=http_status)
+
     @action(detail=True, methods=["post"], url_path="generate-scenes")
     def generate_scenes(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.VIDEO_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = VideoProductionAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.VIDEO_GENERATION, input_payload=data)
@@ -423,6 +461,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-thumbnails")
     def generate_thumbnails(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.THUMBNAIL_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = ThumbnailAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.THUMBNAIL_GENERATION, input_payload=data)
@@ -441,6 +482,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-seo")
     def generate_seo(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.SEO_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = SEOAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.SEO_GENERATION, input_payload=data)
@@ -539,6 +583,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="publish")
     def publish_video(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.YOUTUBE_UPLOAD)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = PublishingAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.YOUTUBE_UPLOAD, input_payload=data)
@@ -558,6 +605,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="assemble-video")
     def assemble_video(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.VIDEO_ASSEMBLY)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = VideoAssemblyAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.VIDEO_ASSEMBLY, input_payload=data)
@@ -573,6 +623,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-thumbnails")
     def generate_thumbnails(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.THUMBNAIL_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = ThumbnailAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.THUMBNAIL_GENERATION, input_payload=data)
@@ -591,6 +644,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-seo")
     def generate_seo(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.SEO_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = SEOAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.SEO_GENERATION, input_payload=data)
@@ -689,6 +745,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="publish")
     def publish_video(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.YOUTUBE_UPLOAD)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = PublishingAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.YOUTUBE_UPLOAD, input_payload=data)
@@ -736,6 +795,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-music")
     def generate_music(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.MUSIC_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         agent = MusicProductionAgent()
         result = agent.execute_with_tracking(
@@ -802,6 +864,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-storyboard")
     def generate_storyboard(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.VIDEO_STORYBOARD)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = VideoDirectorAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.VIDEO_STORYBOARD, input_payload=data)
@@ -817,6 +882,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-thumbnails")
     def generate_thumbnails(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.THUMBNAIL_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = ThumbnailAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.THUMBNAIL_GENERATION, input_payload=data)
@@ -835,6 +903,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-seo")
     def generate_seo(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.SEO_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = SEOAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.SEO_GENERATION, input_payload=data)
@@ -933,6 +1004,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="publish")
     def publish_video(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.YOUTUBE_UPLOAD)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = PublishingAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.YOUTUBE_UPLOAD, input_payload=data)
@@ -949,9 +1023,30 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
             status=code,
         )
 
+    @action(detail=True, methods=["post"], url_path="orchestrate")
+    def orchestrate(self, request, pk=None):
+        project = self.get_object()
+        data = request.data if isinstance(request.data, dict) else {}
+        orchestrator = ProductionOrchestrator()
+        if data.get("advance", True):
+            res = orchestrator.advance_pipeline(project, payload=data)
+        else:
+            res = orchestrator.execute_stage(
+                project, stage=data.get("stage"), payload=data, force=bool(data.get("force", False))
+            )
+        http_status = (
+            status.HTTP_200_OK
+            if res.status in ("COMPLETED", "WAITING_FOR_USER", "skipped")
+            else status.HTTP_400_BAD_REQUEST
+        )
+        return Response(res.to_dict(), status=http_status)
+
     @action(detail=True, methods=["post"], url_path="generate-scenes")
     def generate_scenes(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.VIDEO_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = VideoProductionAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.VIDEO_GENERATION, input_payload=data)
@@ -967,6 +1062,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-thumbnails")
     def generate_thumbnails(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.THUMBNAIL_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = ThumbnailAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.THUMBNAIL_GENERATION, input_payload=data)
@@ -985,6 +1083,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-seo")
     def generate_seo(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.SEO_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = SEOAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.SEO_GENERATION, input_payload=data)
@@ -1083,6 +1184,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="publish")
     def publish_video(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.YOUTUBE_UPLOAD)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = PublishingAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.YOUTUBE_UPLOAD, input_payload=data)
@@ -1102,6 +1206,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="assemble-video")
     def assemble_video(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.VIDEO_ASSEMBLY)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = VideoAssemblyAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.VIDEO_ASSEMBLY, input_payload=data)
@@ -1117,6 +1224,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-thumbnails")
     def generate_thumbnails(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.THUMBNAIL_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = ThumbnailAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.THUMBNAIL_GENERATION, input_payload=data)
@@ -1135,6 +1245,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-seo")
     def generate_seo(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.SEO_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = SEOAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.SEO_GENERATION, input_payload=data)
@@ -1233,6 +1346,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="publish")
     def publish_video(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.YOUTUBE_UPLOAD)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = PublishingAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.YOUTUBE_UPLOAD, input_payload=data)
@@ -1301,6 +1417,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-music")
     def generate_music(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.MUSIC_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         agent = MusicProductionAgent()
         result = agent.execute_with_tracking(
@@ -1367,6 +1486,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-storyboard")
     def generate_storyboard(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.VIDEO_STORYBOARD)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = VideoDirectorAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.VIDEO_STORYBOARD, input_payload=data)
@@ -1382,6 +1504,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-thumbnails")
     def generate_thumbnails(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.THUMBNAIL_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = ThumbnailAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.THUMBNAIL_GENERATION, input_payload=data)
@@ -1400,6 +1525,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-seo")
     def generate_seo(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.SEO_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = SEOAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.SEO_GENERATION, input_payload=data)
@@ -1498,6 +1626,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="publish")
     def publish_video(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.YOUTUBE_UPLOAD)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = PublishingAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.YOUTUBE_UPLOAD, input_payload=data)
@@ -1514,9 +1645,30 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
             status=code,
         )
 
+    @action(detail=True, methods=["post"], url_path="orchestrate")
+    def orchestrate(self, request, pk=None):
+        project = self.get_object()
+        data = request.data if isinstance(request.data, dict) else {}
+        orchestrator = ProductionOrchestrator()
+        if data.get("advance", True):
+            res = orchestrator.advance_pipeline(project, payload=data)
+        else:
+            res = orchestrator.execute_stage(
+                project, stage=data.get("stage"), payload=data, force=bool(data.get("force", False))
+            )
+        http_status = (
+            status.HTTP_200_OK
+            if res.status in ("COMPLETED", "WAITING_FOR_USER", "skipped")
+            else status.HTTP_400_BAD_REQUEST
+        )
+        return Response(res.to_dict(), status=http_status)
+
     @action(detail=True, methods=["post"], url_path="generate-scenes")
     def generate_scenes(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.VIDEO_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = VideoProductionAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.VIDEO_GENERATION, input_payload=data)
@@ -1532,6 +1684,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-thumbnails")
     def generate_thumbnails(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.THUMBNAIL_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = ThumbnailAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.THUMBNAIL_GENERATION, input_payload=data)
@@ -1550,6 +1705,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-seo")
     def generate_seo(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.SEO_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = SEOAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.SEO_GENERATION, input_payload=data)
@@ -1648,6 +1806,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="publish")
     def publish_video(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.YOUTUBE_UPLOAD)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = PublishingAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.YOUTUBE_UPLOAD, input_payload=data)
@@ -1667,6 +1828,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="assemble-video")
     def assemble_video(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.VIDEO_ASSEMBLY)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = VideoAssemblyAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.VIDEO_ASSEMBLY, input_payload=data)
@@ -1682,6 +1846,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-thumbnails")
     def generate_thumbnails(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.THUMBNAIL_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = ThumbnailAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.THUMBNAIL_GENERATION, input_payload=data)
@@ -1700,6 +1867,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-seo")
     def generate_seo(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.SEO_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = SEOAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.SEO_GENERATION, input_payload=data)
@@ -1798,6 +1968,9 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="publish")
     def publish_video(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.YOUTUBE_UPLOAD)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = PublishingAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.YOUTUBE_UPLOAD, input_payload=data)
@@ -1879,6 +2052,9 @@ class LyricsVersionViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-music")
     def generate_music(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.MUSIC_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         agent = MusicProductionAgent()
         result = agent.execute_with_tracking(
@@ -1945,6 +2121,9 @@ class LyricsVersionViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-storyboard")
     def generate_storyboard(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.VIDEO_STORYBOARD)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = VideoDirectorAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.VIDEO_STORYBOARD, input_payload=data)
@@ -1960,6 +2139,9 @@ class LyricsVersionViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-thumbnails")
     def generate_thumbnails(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.THUMBNAIL_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = ThumbnailAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.THUMBNAIL_GENERATION, input_payload=data)
@@ -1978,6 +2160,9 @@ class LyricsVersionViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-seo")
     def generate_seo(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.SEO_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = SEOAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.SEO_GENERATION, input_payload=data)
@@ -2076,6 +2261,9 @@ class LyricsVersionViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="publish")
     def publish_video(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.YOUTUBE_UPLOAD)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = PublishingAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.YOUTUBE_UPLOAD, input_payload=data)
@@ -2092,9 +2280,30 @@ class LyricsVersionViewSet(viewsets.ModelViewSet):
             status=code,
         )
 
+    @action(detail=True, methods=["post"], url_path="orchestrate")
+    def orchestrate(self, request, pk=None):
+        project = self.get_object()
+        data = request.data if isinstance(request.data, dict) else {}
+        orchestrator = ProductionOrchestrator()
+        if data.get("advance", True):
+            res = orchestrator.advance_pipeline(project, payload=data)
+        else:
+            res = orchestrator.execute_stage(
+                project, stage=data.get("stage"), payload=data, force=bool(data.get("force", False))
+            )
+        http_status = (
+            status.HTTP_200_OK
+            if res.status in ("COMPLETED", "WAITING_FOR_USER", "skipped")
+            else status.HTTP_400_BAD_REQUEST
+        )
+        return Response(res.to_dict(), status=http_status)
+
     @action(detail=True, methods=["post"], url_path="generate-scenes")
     def generate_scenes(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.VIDEO_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = VideoProductionAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.VIDEO_GENERATION, input_payload=data)
@@ -2110,6 +2319,9 @@ class LyricsVersionViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-thumbnails")
     def generate_thumbnails(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.THUMBNAIL_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = ThumbnailAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.THUMBNAIL_GENERATION, input_payload=data)
@@ -2128,6 +2340,9 @@ class LyricsVersionViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-seo")
     def generate_seo(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.SEO_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = SEOAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.SEO_GENERATION, input_payload=data)
@@ -2226,6 +2441,9 @@ class LyricsVersionViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="publish")
     def publish_video(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.YOUTUBE_UPLOAD)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = PublishingAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.YOUTUBE_UPLOAD, input_payload=data)
@@ -2245,6 +2463,9 @@ class LyricsVersionViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="assemble-video")
     def assemble_video(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.VIDEO_ASSEMBLY)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = VideoAssemblyAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.VIDEO_ASSEMBLY, input_payload=data)
@@ -2260,6 +2481,9 @@ class LyricsVersionViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-thumbnails")
     def generate_thumbnails(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.THUMBNAIL_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = ThumbnailAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.THUMBNAIL_GENERATION, input_payload=data)
@@ -2278,6 +2502,9 @@ class LyricsVersionViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-seo")
     def generate_seo(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.SEO_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = SEOAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.SEO_GENERATION, input_payload=data)
@@ -2376,6 +2603,9 @@ class LyricsVersionViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="publish")
     def publish_video(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.YOUTUBE_UPLOAD)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = PublishingAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.YOUTUBE_UPLOAD, input_payload=data)
@@ -2615,6 +2845,9 @@ class VideoSceneViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-thumbnails")
     def generate_thumbnails(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.THUMBNAIL_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = ThumbnailAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.THUMBNAIL_GENERATION, input_payload=data)
@@ -2633,6 +2866,9 @@ class VideoSceneViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-seo")
     def generate_seo(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.SEO_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = SEOAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.SEO_GENERATION, input_payload=data)
@@ -2731,6 +2967,9 @@ class VideoSceneViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="publish")
     def publish_video(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.YOUTUBE_UPLOAD)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = PublishingAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.YOUTUBE_UPLOAD, input_payload=data)
@@ -2776,6 +3015,9 @@ class VideoGenerationViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-thumbnails")
     def generate_thumbnails(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.THUMBNAIL_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = ThumbnailAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.THUMBNAIL_GENERATION, input_payload=data)
@@ -2794,6 +3036,9 @@ class VideoGenerationViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="generate-seo")
     def generate_seo(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.SEO_GENERATION)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = SEOAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.SEO_GENERATION, input_payload=data)
@@ -2892,6 +3137,9 @@ class VideoGenerationViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="publish")
     def publish_video(self, request, pk=None):
         project = self.get_object()
+        gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.YOUTUBE_UPLOAD)
+        if not gate_ok:
+            return Response({"detail": gate_err}, status=status.HTTP_400_BAD_REQUEST)
         data = request.data if isinstance(request.data, dict) else {}
         result = PublishingAgent().execute_with_tracking(
             AgentContext(project=project, stage=PipelineState.YOUTUBE_UPLOAD, input_payload=data)

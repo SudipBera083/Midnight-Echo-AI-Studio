@@ -1,7 +1,8 @@
+from pathlib import Path
 from django.db import transaction
 from django.utils import timezone
 
-from .models import PipelineState, ProductionProject
+from .models import ExecutionStatus, PipelineState, ProductionProject
 
 ORDERED_PIPELINE_STAGES: tuple[str, ...] = (
     PipelineState.IDEA_RESEARCH,
@@ -77,9 +78,38 @@ def check_prerequisite_gate(project: ProductionProject, target_stage: str) -> tu
         if not approved_music or not approved_music.validations.filter(passed=True).exists():
             return False, "Approved and validated audio is required before video storyboard."
 
+    if target_stage == PipelineState.VIDEO_GENERATION:
+        sb = project.storyboards.first()
+        if not sb or not sb.scenes.exists():
+            return False, "A VideoStoryboard with scenes is required before video scene generation."
+
     if target_stage == PipelineState.VIDEO_ASSEMBLY:
-        if not project.storyboards.filter(is_approved=True).exists():
-            return False, "An approved VideoStoryboard is required before video assembly."
+        sb = project.storyboards.first()
+        if not sb:
+            return False, "A VideoStoryboard is required before video assembly."
+        scenes = list(sb.scenes.all())
+        if not scenes:
+            return False, "VideoStoryboard has no scenes to assemble."
+        incomplete = [s.scene_number for s in scenes if s.status != ExecutionStatus.COMPLETED]
+        if incomplete:
+            return False, f"All storyboard scenes must complete before assembly (incomplete: {incomplete})."
+        missing_files = [
+            s.scene_number
+            for s in scenes
+            if not s.scene_file_path or not Path(s.scene_file_path).is_file()
+        ]
+        if missing_files:
+            return False, f"Scene output file(s) missing on disk for scenes: {missing_files}."
+        mg = sb.music_generation
+        if not mg or mg.project_id != project.pk or not mg.is_approved:
+            return False, "Approved MusicGeneration for this project is required before video assembly."
+        if not mg.audio_file_path or not Path(mg.audio_file_path).is_file():
+            return False, "Approved audio file is missing on disk."
+
+    if target_stage in (PipelineState.THUMBNAIL_GENERATION, PipelineState.SEO_GENERATION):
+        approved_video = project.video_generations.filter(is_approved=True).first()
+        if not approved_video:
+            return False, f"An approved VideoGeneration is required before {target_stage}."
 
     if target_stage == PipelineState.YOUTUBE_UPLOAD:
         if project.manual_final_approval_required and not project.final_approved:
@@ -87,6 +117,12 @@ def check_prerequisite_gate(project: ProductionProject, target_stage: str) -> tu
         approved_video = project.video_generations.filter(is_approved=True).first()
         if not approved_video or not approved_video.validations.filter(passed=True).exists():
             return False, "Approved and validated final video is required before YouTube upload."
+        if not project.thumbnails.filter(is_selected=True, validation_passed=True).exists():
+            return False, "A selected and validated Thumbnail is required before YouTube upload."
+        if not project.seo_entries.filter(is_approved=True, validation_passed=True).exists():
+            return False, "Approved and validated SEOData is required before YouTube upload."
+        if not project.publishing_jobs.filter(is_approved=True).exists():
+            return False, "An approved PublishingJob is required before YouTube upload."
 
     return True, ""
 

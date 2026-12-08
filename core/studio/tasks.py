@@ -212,6 +212,33 @@ def generate_next_content_recommendations_task(self, project_id: int | None = No
     return generate_analytics_insights_task(project_id=project_id)
 
 
+@shared_task(
+    bind=True,
+    name="studio.orchestrate_project_stage",
+    autoretry_for=(ConnectionError, TimeoutError),
+    retry_backoff=True,
+    max_retries=2,
+)
+def orchestrate_project_stage_task(
+    self,
+    project_id: int,
+    stage: str | None = None,
+    payload: dict | None = None,
+    advance: bool = False,
+) -> dict:
+    from .orchestrator import ProductionOrchestrator
+
+    project = ProductionProject.objects.get(pk=project_id)
+    orchestrator = ProductionOrchestrator()
+    if advance:
+        res = orchestrator.advance_pipeline(project, payload=payload)
+    else:
+        res = orchestrator.execute_stage(
+            project, stage=stage, payload=payload, celery_task_id=self.request.id or ""
+        )
+    return res.to_dict()
+
+
 @shared_task(bind=True, name="studio.run_lyrics_critic_loop")
 def run_lyrics_critic_loop_task(
     self,
@@ -327,6 +354,33 @@ def generate_analytics_insights_task(self, project_id: int | None = None) -> dic
 @shared_task(bind=True, name="studio.generate_next_content_recommendations")
 def generate_next_content_recommendations_task(self, project_id: int | None = None) -> dict:
     return generate_analytics_insights_task(project_id=project_id)
+
+
+@shared_task(
+    bind=True,
+    name="studio.orchestrate_project_stage",
+    autoretry_for=(ConnectionError, TimeoutError),
+    retry_backoff=True,
+    max_retries=2,
+)
+def orchestrate_project_stage_task(
+    self,
+    project_id: int,
+    stage: str | None = None,
+    payload: dict | None = None,
+    advance: bool = False,
+) -> dict:
+    from .orchestrator import ProductionOrchestrator
+
+    project = ProductionProject.objects.get(pk=project_id)
+    orchestrator = ProductionOrchestrator()
+    if advance:
+        res = orchestrator.advance_pipeline(project, payload=payload)
+    else:
+        res = orchestrator.execute_stage(
+            project, stage=stage, payload=payload, celery_task_id=self.request.id or ""
+        )
+    return res.to_dict()
 
 
 @shared_task(bind=True, name="studio.validate_audio")
@@ -499,6 +553,33 @@ def generate_next_content_recommendations_task(self, project_id: int | None = No
     return generate_analytics_insights_task(project_id=project_id)
 
 
+@shared_task(
+    bind=True,
+    name="studio.orchestrate_project_stage",
+    autoretry_for=(ConnectionError, TimeoutError),
+    retry_backoff=True,
+    max_retries=2,
+)
+def orchestrate_project_stage_task(
+    self,
+    project_id: int,
+    stage: str | None = None,
+    payload: dict | None = None,
+    advance: bool = False,
+) -> dict:
+    from .orchestrator import ProductionOrchestrator
+
+    project = ProductionProject.objects.get(pk=project_id)
+    orchestrator = ProductionOrchestrator()
+    if advance:
+        res = orchestrator.advance_pipeline(project, payload=payload)
+    else:
+        res = orchestrator.execute_stage(
+            project, stage=stage, payload=payload, celery_task_id=self.request.id or ""
+        )
+    return res.to_dict()
+
+
 @shared_task(bind=True, name="studio.generate_scene_video")
 def generate_scene_video_task(self, project_id: int, input_payload: dict | None = None) -> dict:
     project = ProductionProject.objects.get(pk=project_id)
@@ -647,6 +728,33 @@ def generate_analytics_insights_task(self, project_id: int | None = None) -> dic
 @shared_task(bind=True, name="studio.generate_next_content_recommendations")
 def generate_next_content_recommendations_task(self, project_id: int | None = None) -> dict:
     return generate_analytics_insights_task(project_id=project_id)
+
+
+@shared_task(
+    bind=True,
+    name="studio.orchestrate_project_stage",
+    autoretry_for=(ConnectionError, TimeoutError),
+    retry_backoff=True,
+    max_retries=2,
+)
+def orchestrate_project_stage_task(
+    self,
+    project_id: int,
+    stage: str | None = None,
+    payload: dict | None = None,
+    advance: bool = False,
+) -> dict:
+    from .orchestrator import ProductionOrchestrator
+
+    project = ProductionProject.objects.get(pk=project_id)
+    orchestrator = ProductionOrchestrator()
+    if advance:
+        res = orchestrator.advance_pipeline(project, payload=payload)
+    else:
+        res = orchestrator.execute_stage(
+            project, stage=stage, payload=payload, celery_task_id=self.request.id or ""
+        )
+    return res.to_dict()
 
 
 @shared_task(bind=True, name="studio.assemble_video")
@@ -799,6 +907,33 @@ def generate_next_content_recommendations_task(self, project_id: int | None = No
     return generate_analytics_insights_task(project_id=project_id)
 
 
+@shared_task(
+    bind=True,
+    name="studio.orchestrate_project_stage",
+    autoretry_for=(ConnectionError, TimeoutError),
+    retry_backoff=True,
+    max_retries=2,
+)
+def orchestrate_project_stage_task(
+    self,
+    project_id: int,
+    stage: str | None = None,
+    payload: dict | None = None,
+    advance: bool = False,
+) -> dict:
+    from .orchestrator import ProductionOrchestrator
+
+    project = ProductionProject.objects.get(pk=project_id)
+    orchestrator = ProductionOrchestrator()
+    if advance:
+        res = orchestrator.advance_pipeline(project, payload=payload)
+    else:
+        res = orchestrator.execute_stage(
+            project, stage=stage, payload=payload, celery_task_id=self.request.id or ""
+        )
+    return res.to_dict()
+
+
 @shared_task(bind=True, name="studio.validate_video")
 def validate_video_task(self, video_generation_id: int) -> dict:
     vg = VideoGeneration.objects.select_related("project").get(pk=video_generation_id)
@@ -947,3 +1082,30 @@ def generate_analytics_insights_task(self, project_id: int | None = None) -> dic
 @shared_task(bind=True, name="studio.generate_next_content_recommendations")
 def generate_next_content_recommendations_task(self, project_id: int | None = None) -> dict:
     return generate_analytics_insights_task(project_id=project_id)
+
+
+@shared_task(
+    bind=True,
+    name="studio.orchestrate_project_stage",
+    autoretry_for=(ConnectionError, TimeoutError),
+    retry_backoff=True,
+    max_retries=2,
+)
+def orchestrate_project_stage_task(
+    self,
+    project_id: int,
+    stage: str | None = None,
+    payload: dict | None = None,
+    advance: bool = False,
+) -> dict:
+    from .orchestrator import ProductionOrchestrator
+
+    project = ProductionProject.objects.get(pk=project_id)
+    orchestrator = ProductionOrchestrator()
+    if advance:
+        res = orchestrator.advance_pipeline(project, payload=payload)
+    else:
+        res = orchestrator.execute_stage(
+            project, stage=stage, payload=payload, celery_task_id=self.request.id or ""
+        )
+    return res.to_dict()
