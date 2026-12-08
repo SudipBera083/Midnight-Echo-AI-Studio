@@ -13,7 +13,7 @@ This guide covers zero-cost self-hosted deployment (both native Linux/Windows an
 ## 2. Environment Configuration
 Copy `core/.env.example` to `core/.env` and set strong production values:
 - `DJANGO_DEBUG=False`
-- `DJANGO_SECRET_KEY=<32+ character random secret>`
+- `DJANGO_SECRET_KEY=<50+ character random secret>`
 - `DJANGO_ALLOWED_HOSTS=studio.example.com`
 - `DJANGO_USE_HTTPS=True` (behind TLS-terminating reverse proxy such as Nginx/Caddy)
 - `DATABASE_URL=postgres://user:password@127.0.0.1:5432/midnight_echo`

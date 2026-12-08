@@ -20,8 +20,14 @@ class ProductionReadinessSmokeTests(TestCase):
             allowed_hosts=["localhost"],
         )
 
-        # Prod mode rejects insecure/short/default keys
-        for bad_key in ("", "short-key", "django-insecure-abc123", "change-me-in-production"):
+        # Prod mode rejects insecure/short/default keys (<50 chars)
+        for bad_key in (
+            "",
+            "short-key",
+            "a" * 48,
+            "django-insecure-abc123",
+            "change-me-in-production",
+        ):
             with self.assertRaises(ImproperlyConfigured):
                 validate_production_settings(
                     debug=False,
