@@ -4247,3 +4247,351 @@ def assemble_storyboard_video(request, project_id: int, storyboard_id: int):
         },
         status=status.HTTP_202_ACCEPTED,
     )
+
+
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def gemini_workspace_import_asset(request, project_id: int):
+    """Import operator-generated Gemini files or text into a production project (unapproved by default)."""
+    from .gemini_workspace import import_gemini_asset
+
+    project = ProductionProject.objects.filter(pk=project_id).first()
+    if not project:
+        return Response({"detail": "Project not found."}, status=status.HTTP_404_NOT_FOUND)
+    data = request.data
+    asset_type = str(data.get("asset_type", "")).strip()
+    file_obj = request.FILES.get("file") if hasattr(request, "FILES") else None
+    text_content = str(data.get("text_content", "") or "")
+    title = str(data.get("title", "") or "")
+    notes = str(data.get("notes", "") or "")
+    prompt_id = str(data.get("prompt_id", "") or "")
+    actor = getattr(getattr(request, "user", None), "username", "") or "studio_operator"
+    try:
+        record = import_gemini_asset(
+            project,
+            asset_type=asset_type,
+            file_obj=file_obj,
+            text_content=text_content,
+            title=title,
+            notes=notes,
+            prompt_id=prompt_id,
+            actor=actor,
+        )
+        return Response(record, status=status.HTTP_201_CREATED)
+    except ValueError as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def system_health(request):
+    """Check real-time connectivity for Database, Redis, Celery, Ollama, and Gemini."""
+    # 1. Database
+    db_status = {"status": "online", "engine": settings.DATABASES["default"]["ENGINE"]}
+    try:
+        connection.ensure_connection()
+    except Exception as exc:
+        db_status = {"status": "offline", "error": str(exc)}
+
+    # 2. Redis
+    redis_status = {"status": "offline", "url": settings.CELERY_BROKER_URL}
+    try:
+        client = redis_lib.Redis.from_url(settings.CELERY_BROKER_URL, socket_connect_timeout=2)
+        if client.ping():
+            redis_status = {"status": "online", "url": settings.CELERY_BROKER_URL}
+    except Exception as exc:
+        redis_status = {"status": "offline", "url": settings.CELERY_BROKER_URL, "error": str(exc)}
+
+    # 3. Celery workers
+    celery_status = {"status": "offline", "workers": []}
+    if redis_status["status"] == "online":
+        try:
+            inspector = celery_app.control.inspect(timeout=1.5)
+            ping_result = inspector.ping() or {}
+            workers = list(ping_result.keys())
+            celery_status = {
+                "status": "online" if workers else "no_workers",
+                "workers": workers,
+            }
+        except Exception as exc:
+            celery_status = {"status": "offline", "workers": [], "error": str(exc)}
+
+    # 4. Ollama
+    ollama_status = OllamaProvider().check_health()
+
+    # 5. Gemini
+    gemini_status = GeminiProvider().check_health()
+
+    # 6. YouTube Data API v3
+    youtube_status = YouTubeDataProvider().check_health()
+
+    # 7. Google Lyria
+    lyria_status = LyriaMusicProvider().check_health()
+
+    # 8. Google Veo & Image Gen
+    veo_status = VeoVideoProvider().check_health()
+    image_status = GeminiImageProvider().check_health()
+    youtube_oauth_status = YouTubeOAuthManager().get_connection_status()
+    youtube_analytics_status = YouTubeAnalyticsProvider().check_health()
+
+    return Response(
+        {
+            "database": db_status,
+            "redis": redis_status,
+            "celery": celery_status,
+            "ollama": ollama_status,
+            "gemini": gemini_status,
+            "youtube": youtube_status,
+            "youtube_oauth": youtube_oauth_status,
+            "youtube_analytics": youtube_analytics_status,
+            "lyria": lyria_status,
+            "veo": veo_status,
+            "image_gen": image_status,
+        }
+    )
+
+
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def youtube_connection_status(request):
+    return Response(YouTubeOAuthManager().get_connection_status())
+
+
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def youtube_readiness(request):
+    """Return secret-free YouTube OAuth and channel upload readiness."""
+    return Response(YouTubeOAuthManager().get_readiness_status())
+
+
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def youtube_connect(request):
+    try:
+        return Response(YouTubeOAuthManager().create_authorization_url())
+    except (ProviderUnavailableError, ProviderError) as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def youtube_oauth_callback(request):
+    oauth_error = request.query_params.get("error", "")
+    if oauth_error:
+        return Response({"detail": f"OAuth authorization rejected: {oauth_error}"}, status=status.HTTP_400_BAD_REQUEST)
+    code = request.query_params.get("code", "")
+    state = request.query_params.get("state", "")
+    if not code or not state:
+        return Response({"detail": "Missing code or state parameter."}, status=status.HTTP_400_BAD_REQUEST)
+    try:
+        return Response(YouTubeOAuthManager().exchange_code(code=code, state=state))
+    except (ProviderUnavailableError, ProviderError) as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def youtube_disconnect(request):
+    return Response(YouTubeOAuthManager().disconnect())
+
+
+def _parse_date_range(request) -> tuple[date, date]:
+    end_str = request.query_params.get("end_date") or (request.data.get("end_date") if isinstance(request.data, dict) else None)
+    start_str = request.query_params.get("start_date") or (request.data.get("start_date") if isinstance(request.data, dict) else None)
+    end_d = date.fromisoformat(end_str) if end_str else timezone.now().date()
+    start_d = date.fromisoformat(start_str) if start_str else (end_d - timedelta(days=30))
+    return start_d, end_d
+
+
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def analytics_overview(request):
+    start_d, end_d = _parse_date_range(request)
+    qs = DailyAnalyticsRecord.objects.filter(
+        youtube_video__isnull=True, record_date__gte=start_d, record_date__lte=end_d
+    )
+    agg = qs.aggregate(
+        total_views=Sum("views"),
+        total_watch_time_minutes=Sum("watch_time_minutes"),
+        total_likes=Sum("likes"),
+        total_comments=Sum("comments"),
+        total_shares=Sum("shares"),
+        subscribers_gained=Sum("subscribers_gained"),
+        subscribers_lost=Sum("subscribers_lost"),
+    )
+    avg_dur_vals = [r.average_view_duration_seconds for r in qs if r.average_view_duration_seconds is not None]
+    avg_pct_vals = [r.average_view_percentage for r in qs if r.average_view_percentage is not None]
+
+    return Response(
+        {
+            "start_date": start_d.isoformat(),
+            "end_date": end_d.isoformat(),
+            "record_count": qs.count(),
+            "integration": YouTubeAnalyticsProvider().check_health(),
+            "metrics": {
+                **agg,
+                "average_view_duration_seconds": round(sum(avg_dur_vals) / len(avg_dur_vals), 2) if avg_dur_vals else None,
+                "average_view_percentage": round(sum(avg_pct_vals) / len(avg_pct_vals), 2) if avg_pct_vals else None,
+            },
+        }
+    )
+
+
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def analytics_channel(request):
+    start_d, end_d = _parse_date_range(request)
+    qs = DailyAnalyticsRecord.objects.filter(
+        youtube_video__isnull=True, record_date__gte=start_d, record_date__lte=end_d
+    ).order_by("record_date")
+    return Response({"records": DailyAnalyticsRecordSerializer(qs, many=True).data})
+
+
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def analytics_videos(request):
+    fmt = request.query_params.get("format")
+    lang = request.query_params.get("language")
+    videos_qs = YouTubeVideo.objects.select_related("project").all()
+    if fmt:
+        videos_qs = videos_qs.filter(content_format=fmt)
+    if lang:
+        videos_qs = videos_qs.filter(project__language__iexact=lang)
+
+    rows = []
+    for v in videos_qs:
+        snap = v.video_analytics_snapshots.first()
+        prof = getattr(v, "performance_profile", None)
+        rows.append(
+            {
+                "id": v.pk,
+                "youtube_video_id": v.youtube_video_id,
+                "youtube_url": v.youtube_url,
+                "title": v.title,
+                "language": v.project.language,
+                "content_format": v.content_format,
+                "classification_confidence": v.classification_confidence,
+                "published_at": v.published_at,
+                "latest_snapshot": VideoAnalyticsSnapshotSerializer(snap).data if snap else None,
+                "performance_profile": ContentPerformanceProfileSerializer(prof).data if prof else None,
+            }
+        )
+    return Response({"videos": rows})
+
+
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def analytics_trends(request):
+    start_d, end_d = _parse_date_range(request)
+    qs = DailyAnalyticsRecord.objects.filter(
+        youtube_video__isnull=True, record_date__gte=start_d, record_date__lte=end_d
+    ).order_by("record_date")
+    series = [
+        {
+            "date": r.record_date.isoformat(),
+            "views": r.views,
+            "watch_time_minutes": r.watch_time_minutes,
+            "subscribers_gained": r.subscribers_gained,
+            "likes": r.likes,
+            "comments": r.comments,
+        }
+        for r in qs
+    ]
+    return Response({"trends": series})
+
+
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def analytics_content_comparison(request):
+    profiles = ContentPerformanceProfile.objects.select_related("youtube_video", "youtube_video__project").all()
+    by_format = {}
+    by_language = {}
+    for p in profiles:
+        snap = p.youtube_video.video_analytics_snapshots.first()
+        views = snap.views if snap else None
+        by_format.setdefault(p.content_format, []).append(views)
+        by_language.setdefault(p.language or "Unknown", []).append(views)
+
+    def _summarize(group_map):
+        out = {}
+        for k, vals in group_map.items():
+            non_null = [v for v in vals if v is not None]
+            out[k] = {
+                "video_count": len(vals),
+                "total_views": sum(non_null) if non_null else None,
+                "avg_views": round(sum(non_null) / len(non_null), 1) if non_null else None,
+            }
+        return out
+
+    return Response({"by_format": _summarize(by_format), "by_language": _summarize(by_language)})
+
+
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def analytics_insights(request):
+    qs = AnalyticsInsight.objects.all()[:50]
+    return Response({"insights": AnalyticsInsightSerializer(qs, many=True).data})
+
+
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def analytics_recommendations(request):
+    feedback = SystemSetting.objects.filter(key="analytics_feedback_context").first()
+    insights = AnalyticsInsight.objects.all()[:20]
+    return Response(
+        {
+            "advisory_feedback": feedback.value if feedback else {},
+            "recommendations": AnalyticsInsightSerializer(insights, many=True).data,
+        }
+    )
+
+
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def analytics_sync_status(request):
+    last_ok = AnalyticsSyncJob.objects.filter(status=ExecutionStatus.COMPLETED).first()
+    latest = AnalyticsSyncJob.objects.first()
+    return Response(
+        {
+            "integration": YouTubeAnalyticsProvider().check_health(),
+            "last_successful_sync_at": last_ok.completed_at if last_ok else None,
+            "latest_job": AnalyticsSyncJobSerializer(latest).data if latest else None,
+        }
+    )
+
+
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def analytics_sync_history(request):
+    jobs = AnalyticsSyncJob.objects.all()[:25]
+    return Response({"history": AnalyticsSyncJobSerializer(jobs, many=True).data})
+
+
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def analytics_sync(request):
+    try:
+        start_d, end_d = _parse_date_range(request)
+    except ValueError as exc:
+        return Response({"detail": f"Invalid date format: {exc}"}, status=status.HTTP_400_BAD_REQUEST)
+    job = sync_analytics_data(provider=YouTubeAnalyticsProvider(), start_date=start_d, end_date=end_d)
+    code = status.HTTP_200_OK if job.status == ExecutionStatus.COMPLETED else status.HTTP_400_BAD_REQUEST
+    return Response(AnalyticsSyncJobSerializer(job).data, status=code)
+
+
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def analytics_generate_insights(request):
+    project = ProductionProject.objects.first()
+    if not project:
+        return Response({"detail": "No ProductionProject available."}, status=status.HTTP_400_BAD_REQUEST)
+    res = AnalyticsAgent().execute_with_tracking(
+        AgentContext(project=project, stage=PipelineState.ANALYTICS_MONITORING)
+    )
+    return Response({"success": res.success, "output": res.output_payload})
+
+
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def analytics_generate_recommendations(request):
+    return analytics_generate_insights(request._request)
