@@ -88,6 +88,31 @@ urlpatterns = [
         views.assemble_storyboard_video,
         name="api-storyboard-assemble",
     ),
+    path(
+        "projects/<int:project_id>/desktop-jobs/",
+        views.project_desktop_jobs,
+        name="api-project-desktop-jobs",
+    ),
+    path(
+        "desktop-jobs/next/",
+        views.claim_next_desktop_job_view,
+        name="api-desktop-jobs-next",
+    ),
+    path(
+        "desktop-jobs/<int:job_id>/heartbeat/",
+        views.desktop_job_heartbeat,
+        name="api-desktop-job-heartbeat",
+    ),
+    path(
+        "desktop-jobs/<int:job_id>/pause-for-human/",
+        views.desktop_job_pause_for_human,
+        name="api-desktop-job-pause",
+    ),
+    path(
+        "desktop-jobs/<int:job_id>/submit-feedback/",
+        views.desktop_job_submit_feedback,
+        name="api-desktop-job-feedback",
+    ),
     path("health/", views.system_health, name="api-health"),
     path("providers/health/", health_views.providers_health_summary, name="api-providers-health"),
     path("providers/readiness/", health_views.providers_readiness_dashboard, name="api-providers-readiness"),

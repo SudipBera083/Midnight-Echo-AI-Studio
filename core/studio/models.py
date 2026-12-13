@@ -399,6 +399,63 @@ class SceneVisualShot(TimestampedModel):
         return f"Scene #{self.video_scene_id} Shot #{self.shot_number} ({self.motion_effect})"
 
 
+class DesktopJobType(models.TextChoices):
+    CHATGPT_CONCEPT_LYRICS = "CHATGPT_CONCEPT_LYRICS", "ChatGPT Concept & Lyrics"
+    GEMINI_AUDIO = "GEMINI_AUDIO", "Gemini Audio"
+    CHATGPT_REVISION = "CHATGPT_REVISION", "ChatGPT Revision"
+    FULL_SONG_LOOP = "FULL_SONG_LOOP", "Full Song Loop"
+
+
+class DesktopJobStatus(models.TextChoices):
+    QUEUED = "QUEUED", "Queued"
+    RUNNING = "RUNNING", "Running"
+    WAITING_FOR_LOGIN = "WAITING_FOR_LOGIN", "Waiting for Login"
+    WAITING_FOR_HUMAN_FEEDBACK = "WAITING_FOR_HUMAN_FEEDBACK", "Waiting for Human Feedback"
+    COMPLETED = "COMPLETED", "Completed"
+    FAILED = "FAILED", "Failed"
+    CANCELLED = "CANCELLED", "Cancelled"
+
+
+class DesktopAutomationJob(TimestampedModel):
+    job_uuid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+    project = models.ForeignKey(ProductionProject, on_delete=models.CASCADE, related_name="desktop_jobs")
+    job_type = models.CharField(
+        max_length=48, choices=DesktopJobType.choices, default=DesktopJobType.FULL_SONG_LOOP
+    )
+    status = models.CharField(
+        max_length=48, choices=DesktopJobStatus.choices, default=DesktopJobStatus.QUEUED, db_index=True
+    )
+    current_step = models.CharField(max_length=120, blank=True, default="")
+    input_payload = models.JSONField(default=dict, blank=True)
+    chatgpt_project_url = models.URLField(max_length=500, blank=True, default="")
+    gemini_url = models.URLField(max_length=500, blank=True, default="")
+    retrieved_lyrics = models.TextField(blank=True, default="")
+    retrieved_prompt = models.TextField(blank=True, default="")
+    downloaded_file_path = models.CharField(max_length=500, blank=True, default="")
+    imported_asset_id = models.CharField(max_length=64, blank=True, default="")
+    attempt_count = models.PositiveIntegerField(default=0)
+    error_message = models.TextField(blank=True, default="")
+    action_log = models.JSONField(default=list, blank=True)
+    screenshot_paths = models.JSONField(default=list, blank=True)
+    claimed_by = models.CharField(max_length=120, blank=True, default="")
+    heartbeat_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["project", "status"]),
+            models.Index(fields=["status", "created_at"]),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(attempt_count__gte=0),
+                name="desktop_job_attempt_non_negative",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"DesktopJob #{self.pk} ({self.job_type}) [{self.status}]"
+
 
 class VideoGeneration(TimestampedModel):
     generation_id = models.UUIDField(default=uuid.uuid4, editable=False, db_index=True)

@@ -87,6 +87,7 @@ from .serializers import (
     AudioValidationSerializer,
     ContentPerformanceProfileSerializer,
     DailyAnalyticsRecordSerializer,
+    DesktopAutomationJobSerializer,
     LyricsValidationSerializer,
     LyricsVersionSerializer,
     MusicGenerationSerializer,
@@ -4247,6 +4248,169 @@ def assemble_storyboard_video(request, project_id: int, storyboard_id: int):
         },
         status=status.HTTP_202_ACCEPTED,
     )
+
+
+@api_view(["GET", "POST"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def project_desktop_jobs(request, project_id: int):
+    """List or create DesktopAutomationJob records for a ProductionProject."""
+    from .desktop_jobs import create_desktop_job
+    from .models import DesktopAutomationJob, DesktopJobType
+
+    project = ProductionProject.objects.filter(pk=project_id).first()
+    if not project:
+        return Response({"detail": "Project not found."}, status=status.HTTP_404_NOT_FOUND)
+
+    if request.method == "GET":
+        jobs = DesktopAutomationJob.objects.filter(project=project).order_by("-created_at")
+        return Response(DesktopAutomationJobSerializer(jobs, many=True).data)
+
+    data = request.data if isinstance(request.data, dict) else {}
+    job_type = str(data.get("job_type") or DesktopJobType.FULL_SONG_LOOP).strip()
+    raw_payload = data.get("input_payload")
+    if raw_payload is None:
+        raw_payload = {
+            k: v
+            for k, v in data.items()
+            if k not in ("job_type", "chatgpt_project_url", "gemini_url")
+        }
+    try:
+        job = create_desktop_job(
+            project,
+            job_type=job_type,
+            input_payload=raw_payload,
+            chatgpt_project_url=str(data.get("chatgpt_project_url") or ""),
+            gemini_url=str(data.get("gemini_url") or ""),
+        )
+        return Response(DesktopAutomationJobSerializer(job).data, status=status.HTTP_201_CREATED)
+    except ValueError as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def claim_next_desktop_job_view(request):
+    """Atomically claim the next QUEUED DesktopAutomationJob."""
+    from .desktop_jobs import claim_next_desktop_job
+
+    agent_name = str(
+        request.query_params.get("agent_name")
+        or getattr(getattr(request, "user", None), "username", "")
+        or "windows_desktop_agent"
+    )
+    job = claim_next_desktop_job(agent_name=agent_name)
+    if job is None:
+        return Response({"job": None}, status=status.HTTP_200_OK)
+    return Response({"job": DesktopAutomationJobSerializer(job).data}, status=status.HTTP_200_OK)
+
+
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def desktop_job_heartbeat(request, job_id: int):
+    """Update progress, current step, and sanitized action logs for a running DesktopAutomationJob."""
+    from .desktop_jobs import update_desktop_job_heartbeat
+    from .models import DesktopAutomationJob
+
+    job = DesktopAutomationJob.objects.select_related("project").filter(pk=job_id).first()
+    if not job:
+        return Response({"detail": "DesktopAutomationJob not found."}, status=status.HTTP_404_NOT_FOUND)
+
+    data = request.data if isinstance(request.data, dict) else {}
+    req_proj = data.get("project_id")
+    if req_proj is not None and int(req_proj) != job.project_id:
+        return Response({"detail": "Job does not belong to the specified project."}, status=status.HTTP_404_NOT_FOUND)
+
+    try:
+        updated = update_desktop_job_heartbeat(
+            job,
+            current_step=str(data.get("current_step") or ""),
+            action_entries=data.get("action_log"),
+            screenshot_paths=data.get("screenshot_paths"),
+            retrieved_lyrics=data.get("retrieved_lyrics"),
+            retrieved_prompt=data.get("retrieved_prompt"),
+            downloaded_file_path=data.get("downloaded_file_path"),
+            resume_from_login=bool(data.get("resume_from_login", False)),
+        )
+        return Response(DesktopAutomationJobSerializer(updated).data, status=status.HTTP_200_OK)
+    except ValueError as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def desktop_job_pause_for_human(request, job_id: int):
+    """Pause a DesktopAutomationJob for WAITING_FOR_LOGIN or WAITING_FOR_HUMAN_FEEDBACK."""
+    from .desktop_jobs import pause_desktop_job_for_human
+    from .models import DesktopAutomationJob
+
+    job = DesktopAutomationJob.objects.select_related("project").filter(pk=job_id).first()
+    if not job:
+        return Response({"detail": "DesktopAutomationJob not found."}, status=status.HTTP_404_NOT_FOUND)
+
+    data = request.data if isinstance(request.data, dict) else {}
+    req_proj = data.get("project_id")
+    if req_proj is not None and int(req_proj) != job.project_id:
+        return Response({"detail": "Job does not belong to the specified project."}, status=status.HTTP_404_NOT_FOUND)
+
+    try:
+        updated = pause_desktop_job_for_human(
+            job,
+            target_status=str(data.get("status") or "").strip(),
+            reason=str(data.get("reason") or ""),
+            downloaded_file_path=data.get("downloaded_file_path"),
+            retrieved_lyrics=data.get("retrieved_lyrics"),
+            retrieved_prompt=data.get("retrieved_prompt"),
+        )
+        return Response(DesktopAutomationJobSerializer(updated).data, status=status.HTTP_200_OK)
+    except ValueError as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def desktop_job_submit_feedback(request, job_id: int):
+    """Submit track approval, music revision feedback, or job cancellation for a DesktopAutomationJob."""
+    from .desktop_jobs import submit_desktop_job_feedback
+    from .models import DesktopAutomationJob
+
+    job = DesktopAutomationJob.objects.select_related("project").filter(pk=job_id).first()
+    if not job:
+        return Response({"detail": "DesktopAutomationJob not found."}, status=status.HTTP_404_NOT_FOUND)
+
+    data = request.data
+    req_proj = data.get("project_id")
+    if req_proj is not None and str(req_proj).strip() != "":
+        try:
+            if int(req_proj) != job.project_id:
+                return Response(
+                    {"detail": "Job does not belong to the specified project."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+        except (TypeError, ValueError):
+            return Response({"detail": "Invalid project_id."}, status=status.HTTP_400_BAD_REQUEST)
+
+    uploaded_file = request.FILES.get("file") if hasattr(request, "FILES") else None
+    actor = getattr(getattr(request, "user", None), "username", "") or "studio_operator"
+    try:
+        res = submit_desktop_job_feedback(
+            job,
+            action=str(data.get("action") or ""),
+            feedback=str(data.get("feedback") or ""),
+            uploaded_file=uploaded_file,
+            actor=actor,
+        )
+        return Response(
+            {
+                "job": DesktopAutomationJobSerializer(res["job"]).data,
+                "revision_job": DesktopAutomationJobSerializer(res["revision_job"]).data
+                if res["revision_job"]
+                else None,
+                "imported_assets": res["imported_assets"],
+            },
+            status=status.HTTP_200_OK,
+        )
+    except ValueError as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
 
 @api_view(["POST"])

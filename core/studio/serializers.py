@@ -8,6 +8,7 @@ from .models import (
     AudioValidation,
     ContentPerformanceProfile,
     DailyAnalyticsRecord,
+    DesktopAutomationJob,
     LyricsValidation,
     LyricsVersion,
     MusicGeneration,
@@ -84,6 +85,11 @@ class SceneVisualShotSerializer(serializers.ModelSerializer):
         model = SceneVisualShot
         fields = "__all__"
 
+
+class DesktopAutomationJobSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = DesktopAutomationJob
+        fields = "__all__"
 
 
 class VideoStoryboardSerializer(serializers.ModelSerializer):
