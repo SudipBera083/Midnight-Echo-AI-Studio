@@ -131,13 +131,30 @@ class JobManager:
             current_state = step
 
             try:
-                handler = self.step_handlers.get(step, self._default_simulated_step)
-                step_output = handler(step, backend_job, local) if handler is self._default_simulated_step else handler(backend_job, local)
+                if step in self.step_handlers:
+                    step_output = self.step_handlers[step](backend_job, local)
+                else:
+                    step_output = self._default_simulated_step(step, backend_job, local)
                 if isinstance(step_output, dict) and step_output.get("pause_status"):
                     pause_status = str(step_output["pause_status"])
                     reason = str(step_output.get("reason") or f"Paused at {step}")
+                    if isinstance(step_output.get("checkpoint_updates"), dict):
+                        merged_cp = dict(local.get("checkpoint_data") or {})
+                        merged_cp.update(step_output["checkpoint_updates"])
+                        local = self.store.upsert_job(
+                            job_uuid=job_uuid,
+                            backend_job_id=backend_job_id,
+                            project_id=int(backend_job["project"]),
+                            current_step=str(step),
+                            status=str(AgentState.PAUSED),
+                            checkpoint_data=merged_cp,
+                            completed_steps=list(local.get("completed_steps") or []),
+                            retry_count=int(local.get("retry_count") or 0),
+                        )
+                    else:
+                        local = self.store.update_status(job_uuid, str(AgentState.PAUSED), current_step=str(step))
                     self.api_client.pause_for_human(backend_job_id, status=pause_status, reason=reason)
-                    return self.store.update_status(job_uuid, str(AgentState.PAUSED), current_step=str(step))
+                    return local
 
                 extra_hb: dict[str, Any] = {}
                 if step == AgentState.EXTRACT_RESPONSE and isinstance(step_output, dict):

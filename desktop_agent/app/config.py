@@ -32,6 +32,7 @@ class AgentConfig:
     screenshot_dir: Path
     browser_enabled: bool
     browser_channel: str
+    browser_cdp_url: str
     browser_profile_dir: Path
     chatgpt_project_url: str
     gemini_url: str
@@ -59,6 +60,7 @@ class AgentConfig:
             screenshot_dir=(root / os.getenv("DESKTOP_AGENT_SCREENSHOT_DIR", "logs/screenshots")).resolve(),
             browser_enabled=os.getenv("DESKTOP_AGENT_BROWSER_ENABLED", "false").lower() in ("1", "true", "yes"),
             browser_channel=os.getenv("DESKTOP_AGENT_BROWSER_CHANNEL", "").strip(),
+            browser_cdp_url=os.getenv("DESKTOP_AGENT_BROWSER_CDP_URL", "").strip().rstrip("/"),
             browser_profile_dir=Path(raw_profile).resolve(),
             chatgpt_project_url=os.getenv("DESKTOP_AGENT_CHATGPT_PROJECT_URL", "").strip(),
             gemini_url=os.getenv("DESKTOP_AGENT_GEMINI_URL", "https://gemini.google.com/app").strip(),

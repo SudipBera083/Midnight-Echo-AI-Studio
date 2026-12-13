@@ -10,7 +10,7 @@ from .chatgpt_controller import ChatGPTController
 from .checkpoint_store import CheckpointStore
 from .config import AgentConfig
 from .download_monitor import DownloadMonitor
-from .gemini_controller import GeminiController
+from .gemini_controller import GeminiController, find_manual_fallback_audio
 from .job_manager import AgentState, JobManager
 from .logging_config import configure_logging
 from .recovery import reconcile_unfinished_jobs
@@ -44,6 +44,7 @@ def run_agent_loop(*, max_cycles: int | None = None) -> None:
             cfg.screenshot_dir,
             headless=False,
             channel=cfg.browser_channel or None,
+            cdp_url=cfg.browser_cdp_url or None,
         )
         chatgpt = ChatGPTController(browser)
         gemini = GeminiController(browser, generation_timeout_seconds=cfg.generation_timeout_seconds)
@@ -55,9 +56,19 @@ def run_agent_loop(*, max_cycles: int | None = None) -> None:
             return chatgpt.submit_and_extract(url, idea)
 
         def _handle_gemini(backend_job, local):
+            cp = local.get("checkpoint_data") or {}
+            fallback_since = cp.get("manual_fallback_since")
+            if fallback_since is not None:
+                manual_hit = find_manual_fallback_audio(
+                    cfg.download_dir,
+                    since_epoch=float(fallback_since),
+                    duplicate_tracker=gemini.duplicate_tracker,
+                )
+                if manual_hit is not None:
+                    return manual_hit
             url = backend_job.get("gemini_url") or cfg.gemini_url
-            prompt = (local.get("checkpoint_data") or {}).get("retrieved_prompt") or backend_job.get("retrieved_prompt") or ""
-            return gemini.submit_and_download(url, str(prompt))
+            prompt = cp.get("retrieved_prompt") or backend_job.get("retrieved_prompt") or ""
+            return gemini.submit_with_manual_fallback(url, str(prompt))
 
         step_handlers = {
             AgentState.EXTRACT_RESPONSE: _handle_chatgpt,

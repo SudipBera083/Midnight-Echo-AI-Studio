@@ -5,8 +5,9 @@ import logging
 from pathlib import Path
 import re
 from typing import Any
+from urllib.parse import urlparse
 
-from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwright
+from playwright.sync_api import Browser, BrowserContext, Page, Playwright, sync_playwright
 
 logger = logging.getLogger("midnight_echo_desktop_agent.browser")
 
@@ -27,9 +28,21 @@ class BrowserAutomationError(RuntimeError):
     """Raised on browser launch, crash, timeout, or selector failures."""
 
 
+def validate_loopback_cdp_url(cdp_url: str) -> str:
+    """Ensure CDP endpoint is strictly bound to loopback (127.0.0.1 / localhost / ::1)."""
+    parsed = urlparse(cdp_url.strip())
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https", "ws", "wss") or host not in ("127.0.0.1", "localhost", "::1"):
+        raise BrowserAutomationError(
+            f"CDP URL must be bound to loopback (127.0.0.1/localhost/::1); rejected '{cdp_url}'."
+        )
+    return cdp_url.strip().rstrip("/")
+
+
 class BrowserController:
     """
-    Manages a visible Chromium persistent context under a dedicated Midnight Echo profile.
+    Manages a visible Chromium persistent context or attaches via loopback CDP to a
+    user-launched dedicated Chrome instance under %LOCALAPPDATA%\\MidnightEcho\\BrowserProfile.
     Never uses the user's default Chrome profile and never extracts cookies/passwords/tokens.
     """
 
@@ -41,6 +54,7 @@ class BrowserController:
         *,
         headless: bool = False,
         channel: str | None = None,
+        cdp_url: str | None = None,
         default_timeout_ms: int = 30000,
     ) -> None:
         self.profile_dir = profile_dir
@@ -48,13 +62,16 @@ class BrowserController:
         self.screenshot_dir = screenshot_dir
         self.headless = headless
         self.channel = channel
+        self.cdp_url = validate_loopback_cdp_url(cdp_url) if cdp_url and cdp_url.strip() else None
         self.default_timeout_ms = default_timeout_ms
         self._playwright: Playwright | None = None
+        self._browser: Browser | None = None
         self._context: BrowserContext | None = None
         self._page: Page | None = None
+        self._attached_via_cdp: bool = False
 
     def start(self) -> Page:
-        """Launch visible Chromium with the dedicated persistent profile."""
+        """Attach via loopback CDP if configured, otherwise launch visible Chromium with the dedicated profile."""
         if self._context is not None and self.is_alive():
             assert self._page is not None
             return self._page
@@ -63,42 +80,64 @@ class BrowserController:
         self.download_dir.mkdir(parents=True, exist_ok=True)
         self.screenshot_dir.mkdir(parents=True, exist_ok=True)
 
+        try:
+            self._playwright = sync_playwright().start()
+            if self.cdp_url:
+                return self._start_cdp()
+            return self._start_persistent_launch()
+        except Exception as exc:
+            self.stop()
+            raise BrowserAutomationError(f"Failed to initialize Playwright browser: {exc}") from exc
+
+    def _start_cdp(self) -> Page:
+        assert self._playwright is not None and self.cdp_url is not None
+        self._browser = self._playwright.chromium.connect_over_cdp(self.cdp_url)
+        self._attached_via_cdp = True
+        contexts = self._browser.contexts
+        self._context = contexts[0] if contexts else self._browser.new_context(accept_downloads=True)
+        self._context.set_default_timeout(self.default_timeout_ms)
+        open_pages = [p for p in self._context.pages if not p.is_closed()]
+        self._page = open_pages[0] if open_pages else self._context.new_page()
+        logger.info("Attached to user-launched Chrome via loopback CDP (%s).", self.cdp_url)
+        return self._page
+
+    def _start_persistent_launch(self) -> Page:
+        assert self._playwright is not None
+        self._attached_via_cdp = False
         channels_to_try: tuple[str | None, ...] = (
             (self.channel,) if self.channel else ("chrome", "msedge", None)
         )
         last_exc: Exception | None = None
-        try:
-            self._playwright = sync_playwright().start()
-            for ch in channels_to_try:
-                try:
-                    kwargs: dict[str, Any] = {
-                        "user_data_dir": str(self.profile_dir),
-                        "headless": self.headless,
-                        "accept_downloads": True,
-                        "downloads_path": str(self.download_dir),
-                        "viewport": {"width": 1366, "height": 860},
-                    }
-                    if ch:
-                        kwargs["channel"] = ch
-                    self._context = self._playwright.chromium.launch_persistent_context(**kwargs)
-                    logger.info("Launched persistent browser context (channel=%s, headless=%s).", ch or "bundled", self.headless)
-                    break
-                except Exception as exc:
-                    last_exc = exc
-                    logger.warning("Browser launch attempt failed for channel=%s: %s", ch or "bundled", exc)
-            if self._context is None:
-                assert last_exc is not None
-                raise last_exc
-            self._context.set_default_timeout(self.default_timeout_ms)
-            pages = self._context.pages
-            self._page = pages[0] if pages else self._context.new_page()
-            return self._page
-        except Exception as exc:
-            self.stop()
-            raise BrowserAutomationError(f"Failed to launch Playwright Chromium: {exc}") from exc
+        for ch in channels_to_try:
+            try:
+                kwargs: dict[str, Any] = {
+                    "user_data_dir": str(self.profile_dir),
+                    "headless": self.headless,
+                    "accept_downloads": True,
+                    "downloads_path": str(self.download_dir),
+                    "viewport": {"width": 1366, "height": 860},
+                }
+                if ch:
+                    kwargs["channel"] = ch
+                self._context = self._playwright.chromium.launch_persistent_context(**kwargs)
+                logger.info("Launched persistent browser context (channel=%s, headless=%s).", ch or "bundled", self.headless)
+                break
+            except Exception as exc:
+                last_exc = exc
+                logger.warning("Browser launch attempt failed for channel=%s: %s", ch or "bundled", exc)
+        if self._context is None:
+            assert last_exc is not None
+            raise last_exc
+        self._context.set_default_timeout(self.default_timeout_ms)
+        pages = [p for p in self._context.pages if not p.is_closed()]
+        self._page = pages[0] if pages else self._context.new_page()
+        return self._page
 
     def is_alive(self) -> bool:
         try:
+            if self._attached_via_cdp:
+                if self._browser is None or not self._browser.is_connected():
+                    return False
             return bool(self._context is not None and self._page is not None and not self._page.is_closed())
         except Exception:
             return False
@@ -110,20 +149,31 @@ class BrowserController:
         return self._page
 
     def restart(self) -> Page:
-        logger.warning("Restarting browser persistent context after close/crash.")
+        logger.warning("Reconnecting/restarting browser session.")
         self.stop()
         return self.start()
 
     def stop(self) -> None:
-        for obj, method in ((self._context, "close"), (self._playwright, "stop")):
-            if obj is not None:
-                try:
-                    getattr(obj, method)()
-                except Exception:
-                    pass
+        if self._attached_via_cdp:
+            # Disconnect Playwright cleanly WITHOUT closing the user's Chrome window/contexts.
+            for obj, method in ((self._browser, "close"), (self._playwright, "stop")):
+                if obj is not None:
+                    try:
+                        getattr(obj, method)()
+                    except Exception:
+                        pass
+        else:
+            for obj, method in ((self._context, "close"), (self._playwright, "stop")):
+                if obj is not None:
+                    try:
+                        getattr(obj, method)()
+                    except Exception:
+                        pass
         self._page = None
         self._context = None
+        self._browser = None
         self._playwright = None
+        self._attached_via_cdp = False
 
     def save_sanitized_screenshot(self, page: Page, label: str) -> str | None:
         """
