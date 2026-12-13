@@ -16,6 +16,8 @@ $PyExe = Join-Path $VenvDir "Scripts\python.exe"
 Write-Host "Installing desktop_agent dependencies into isolated venv..."
 & $PyExe -m pip install --upgrade pip
 & $PyExe -m pip install -r (Join-Path $AgentRoot "requirements.txt")
+Write-Host "Installing Playwright Chromium browser into isolated cache..."
+& $PyExe -m playwright install chromium
 
 $EnvExample = Join-Path $AgentRoot ".env.example"
 $EnvFile = Join-Path $AgentRoot ".env"

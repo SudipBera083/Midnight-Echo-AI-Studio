@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -8,6 +9,7 @@ import subprocess
 import threading
 import time
 from typing import Any
+import uuid
 from PIL import Image, UnidentifiedImageError
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
@@ -26,6 +28,41 @@ def is_incomplete_download(path: Path) -> bool:
         return True
     name_lower = path.name.lower()
     return any(name_lower.endswith(ext) for ext in INCOMPLETE_SUFFIXES)
+
+
+def compute_file_sha256(file_path: Path) -> str:
+    h = hashlib.sha256()
+    with file_path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def non_overwriting_path(directory: Path, filename: str) -> Path:
+    """Return a destination path inside `directory` that never overwrites an existing file."""
+    directory.mkdir(parents=True, exist_ok=True)
+    safe_name = Path(filename or "download.bin").name
+    candidate = directory / safe_name
+    if not candidate.exists():
+        return candidate
+    stem = candidate.stem
+    suffix = candidate.suffix
+    return directory / f"{stem}_{uuid.uuid4().hex[:8]}{suffix}"
+
+
+class DuplicateDownloadTracker:
+    """Tracks SHA-256 hashes of downloaded files to detect duplicate downloads."""
+
+    def __init__(self) -> None:
+        self._seen: dict[str, str] = {}
+
+    def register(self, file_path: Path) -> dict[str, Any]:
+        digest = compute_file_sha256(file_path)
+        prev = self._seen.get(digest)
+        is_dup = prev is not None
+        if not is_dup:
+            self._seen[digest] = str(file_path.resolve())
+        return {"sha256": digest, "is_duplicate": is_dup, "original_path": prev}
 
 
 def wait_until_stable(

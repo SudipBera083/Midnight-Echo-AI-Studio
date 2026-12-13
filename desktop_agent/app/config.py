@@ -29,6 +29,13 @@ class AgentConfig:
     db_path: Path
     download_dir: Path
     log_dir: Path
+    screenshot_dir: Path
+    browser_enabled: bool
+    browser_channel: str
+    browser_profile_dir: Path
+    chatgpt_project_url: str
+    gemini_url: str
+    generation_timeout_seconds: float
     poll_interval_seconds: float
     heartbeat_interval_seconds: float
     stability_wait_seconds: float
@@ -39,6 +46,8 @@ class AgentConfig:
     def from_env(cls, base_dir: Path | None = None) -> "AgentConfig":
         root = base_dir or Path(__file__).resolve().parent.parent
         load_dotenv_file(root / ".env")
+        default_profile = Path(os.getenv("LOCALAPPDATA", str(root / "data"))) / "MidnightEcho" / "BrowserProfile"
+        raw_profile = os.path.expandvars(os.getenv("DESKTOP_AGENT_BROWSER_PROFILE_DIR", str(default_profile)))
         return cls(
             api_base_url=os.getenv("MIDNIGHT_ECHO_API_BASE_URL", "http://127.0.0.1:8080/api/v1").rstrip("/"),
             agent_name=os.getenv("MIDNIGHT_ECHO_AGENT_NAME", "windows-desktop-agent-1"),
@@ -47,6 +56,13 @@ class AgentConfig:
             db_path=(root / os.getenv("DESKTOP_AGENT_DB_PATH", "data/agent_checkpoints.db")).resolve(),
             download_dir=(root / os.getenv("DESKTOP_AGENT_DOWNLOAD_DIR", "downloads")).resolve(),
             log_dir=(root / os.getenv("DESKTOP_AGENT_LOG_DIR", "logs")).resolve(),
+            screenshot_dir=(root / os.getenv("DESKTOP_AGENT_SCREENSHOT_DIR", "logs/screenshots")).resolve(),
+            browser_enabled=os.getenv("DESKTOP_AGENT_BROWSER_ENABLED", "false").lower() in ("1", "true", "yes"),
+            browser_channel=os.getenv("DESKTOP_AGENT_BROWSER_CHANNEL", "").strip(),
+            browser_profile_dir=Path(raw_profile).resolve(),
+            chatgpt_project_url=os.getenv("DESKTOP_AGENT_CHATGPT_PROJECT_URL", "").strip(),
+            gemini_url=os.getenv("DESKTOP_AGENT_GEMINI_URL", "https://gemini.google.com/app").strip(),
+            generation_timeout_seconds=float(os.getenv("DESKTOP_AGENT_GENERATION_TIMEOUT_SECONDS", "600")),
             poll_interval_seconds=float(os.getenv("DESKTOP_AGENT_POLL_INTERVAL_SECONDS", "10")),
             heartbeat_interval_seconds=float(os.getenv("DESKTOP_AGENT_HEARTBEAT_INTERVAL_SECONDS", "15")),
             stability_wait_seconds=float(os.getenv("DESKTOP_AGENT_STABILITY_WAIT_SECONDS", "1.0")),

@@ -5,10 +5,13 @@ import sys
 import time
 
 from .api_client import BackendAPIClient, BackendAPIError
+from .browser_controller import BrowserController
+from .chatgpt_controller import ChatGPTController
 from .checkpoint_store import CheckpointStore
 from .config import AgentConfig
 from .download_monitor import DownloadMonitor
-from .job_manager import JobManager
+from .gemini_controller import GeminiController
+from .job_manager import AgentState, JobManager
 from .logging_config import configure_logging
 from .recovery import reconcile_unfinished_jobs
 
@@ -32,7 +35,36 @@ def run_agent_loop(*, max_cycles: int | None = None) -> None:
         stability_wait_seconds=cfg.stability_wait_seconds,
         stability_checks=cfg.stability_checks,
     )
-    manager = JobManager(store, api)
+    browser = None
+    step_handlers = None
+    if cfg.browser_enabled:
+        browser = BrowserController(
+            cfg.browser_profile_dir,
+            cfg.download_dir,
+            cfg.screenshot_dir,
+            headless=False,
+            channel=cfg.browser_channel or None,
+        )
+        chatgpt = ChatGPTController(browser)
+        gemini = GeminiController(browser, generation_timeout_seconds=cfg.generation_timeout_seconds)
+
+        def _handle_chatgpt(backend_job, _local):
+            url = backend_job.get("chatgpt_project_url") or cfg.chatgpt_project_url
+            payload = backend_job.get("input_payload") or {}
+            idea = str(payload.get("feedback") or payload.get("song_idea") or "")
+            return chatgpt.submit_and_extract(url, idea)
+
+        def _handle_gemini(backend_job, local):
+            url = backend_job.get("gemini_url") or cfg.gemini_url
+            prompt = (local.get("checkpoint_data") or {}).get("retrieved_prompt") or backend_job.get("retrieved_prompt") or ""
+            return gemini.submit_and_download(url, str(prompt))
+
+        step_handlers = {
+            AgentState.EXTRACT_RESPONSE: _handle_chatgpt,
+            AgentState.DOWNLOAD_AUDIO: _handle_gemini,
+        }
+
+    manager = JobManager(store, api, step_handlers=step_handlers)
 
     stop_requested = False
 
@@ -76,6 +108,8 @@ def run_agent_loop(*, max_cycles: int | None = None) -> None:
                 logger.warning("Backend poll error: %s", exc)
                 time.sleep(cfg.poll_interval_seconds)
     finally:
+        if browser is not None:
+            browser.stop()
         monitor.stop()
         logger.info("Desktop Agent stopped cleanly.")
 
