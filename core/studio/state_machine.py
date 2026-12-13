@@ -65,9 +65,15 @@ def check_prerequisite_gate(project: ProductionProject, target_stage: str) -> tu
             return False, "A selected SongIdea is required before lyrics generation."
 
     if target_stage == PipelineState.MUSIC_GENERATION:
+        from agents.phase3 import is_placeholder_lyrics
+
         approved_lyrics = project.lyrics_versions.filter(is_approved=True).first()
-        if not approved_lyrics or not approved_lyrics.validations.filter(passed=True, overall_score__gte=85.0).exists():
-            return False, "Approved and validated lyrics (score >= 85) are required before music generation."
+        if (
+            not approved_lyrics
+            or is_placeholder_lyrics(approved_lyrics)
+            or not approved_lyrics.validations.filter(passed=True, overall_score__gte=85.0).exists()
+        ):
+            return False, "Approved and validated non-placeholder lyrics (score >= 85) are required before music generation."
 
     if target_stage == PipelineState.AUDIO_VALIDATION:
         if not project.music_generations.filter(status="COMPLETED").exists():

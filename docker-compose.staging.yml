@@ -49,6 +49,8 @@ services:
       CELERY_BROKER_URL: redis://redis:6379/0
       CELERY_RESULT_BACKEND: redis://redis:6379/1
       MEDIA_ROOT: /app/media
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://127.0.0.1:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:8b}
       LYRIA_ENABLED: "false"
       VEO_ENABLED: "false"
       IMAGE_GEN_ENABLED: "false"
@@ -56,6 +58,8 @@ services:
       YOUTUBE_OAUTH_CLIENT_SECRETS_FILE: ""
       DJANGO_EMAIL_BACKEND: ${DJANGO_EMAIL_BACKEND:-django.core.mail.backends.smtp.EmailBackend}
       DJANGO_STATIC_ROOT: /app/core/staticfiles
+      USE_X_ACCEL_REDIRECT: "True"
+      X_ACCEL_MEDIA_PREFIX: "/_internal_media/"
     volumes:
       - staging_media_data:/app/media
       - staging_static_data:/app/core/staticfiles
@@ -67,7 +71,7 @@ services:
       redis:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/api/v1/monitoring/summary/ || exit 1"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/api/v1/healthz/ || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -93,6 +97,8 @@ services:
       CELERY_WORKER_CONCURRENCY: "1"
       CELERY_WORKER_PREFETCH_MULTIPLIER: "1"
       MEDIA_ROOT: /app/media
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://127.0.0.1:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:8b}
       LYRIA_ENABLED: "false"
       VEO_ENABLED: "false"
       IMAGE_GEN_ENABLED: "false"
@@ -126,6 +132,8 @@ services:
       CELERY_BROKER_URL: redis://redis:6379/0
       CELERY_RESULT_BACKEND: redis://redis:6379/1
       MEDIA_ROOT: /app/media
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://127.0.0.1:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:8b}
       LYRIA_ENABLED: "false"
       VEO_ENABLED: "false"
       IMAGE_GEN_ENABLED: "false"

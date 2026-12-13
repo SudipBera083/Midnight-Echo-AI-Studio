@@ -1,10 +1,13 @@
 from pathlib import Path
 from typing import Any
 from django.db.models import Count, Prefetch, Q, Sum
-from rest_framework import status
-from rest_framework.decorators import api_view
+from rest_framework import permissions, status
+from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 
+from ai_providers.registry import get_provider_readiness_summary
+from ai_providers.youtube_oauth import YouTubeOAuthManager
+from .gemini_workspace import get_latest_external_generation_status
 from .models import (
     AgentExecution,
     AnalyticsSyncJob,
@@ -16,6 +19,7 @@ from .models import (
     MusicGeneration,
     PipelineState,
     ProductionProject,
+    ProviderConfiguration,
     ProviderHealthCheck,
     PublishingJob,
     SEOData,
@@ -25,7 +29,8 @@ from .models import (
     VideoStoryboard,
     YouTubeVideo,
 )
-from .orchestrator import classify_failure
+from .orchestrator import ProductionOrchestrator, classify_failure
+from .permissions import IsStudioOperator
 from .security import redact_sensitive_text
 from .state_machine import ORDERED_PIPELINE_STAGES
 
@@ -45,6 +50,7 @@ def _project_progress(current_state: str, previous_state: str) -> int:
 
 
 @api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
 def command_center_summary(request):
     """Executive overview, publishing summary, analytics summary, and provider health summary."""
     proj_counts = ProductionProject.objects.aggregate(
@@ -151,6 +157,13 @@ def command_center_summary(request):
         ),
     }
 
+    usage_agg = ProviderConfiguration.objects.aggregate(
+        total_usage_today=Sum("usage_today"),
+        total_estimated_cost_usd=Sum("estimated_cost_usd"),
+    )
+    provider_readiness = get_provider_readiness_summary()
+    yt_readiness = YouTubeOAuthManager().get_readiness_status()
+
     return Response(
         {
             "executive": executive,
@@ -161,12 +174,19 @@ def command_center_summary(request):
                 "top_videos": top_videos,
             },
             "provider_health": health_summary,
+            "provider_readiness": provider_readiness,
+            "ai_usage": {
+                "total_usage_today": int(usage_agg.get("total_usage_today") or 0),
+                "total_estimated_cost_usd": float(usage_agg.get("total_estimated_cost_usd") or 0.0),
+            },
+            "youtube_readiness": yt_readiness,
             "pipeline_stages": list(ORDERED_PIPELINE_STAGES),
         }
     )
 
 
 @api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
 def command_center_projects(request):
     """Filterable, sortable, paginated project listing with pipeline stage details."""
     qs = ProductionProject.objects.prefetch_related(
@@ -237,6 +257,7 @@ def command_center_projects(request):
                 "created_at": p.created_at.isoformat(),
                 "updated_at": p.updated_at.isoformat(),
                 "last_activity_at": (latest_exec.created_at if latest_exec else p.updated_at).isoformat(),
+                "external_generation_status": get_latest_external_generation_status(p),
                 "stage_details": stage_map,
             }
         )
@@ -252,6 +273,7 @@ def command_center_projects(request):
 
 
 @api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
 def command_center_approvals(request):
     """Aggregate all pending human approval items without bypassing any state-machine rules."""
     lyrics_pending = [
@@ -308,6 +330,7 @@ def command_center_approvals(request):
 
 
 @api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
 def command_center_assets(request):
     """Summarize generated assets with verified file availability on disk."""
     assets: list[dict[str, Any]] = []
@@ -386,6 +409,7 @@ def command_center_assets(request):
 
 
 @api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
 def command_center_activity(request):
     """Unified sanitized activity timeline across agent executions and provider health incidents."""
     timeline: list[dict[str, Any]] = []
@@ -418,3 +442,13 @@ def command_center_activity(request):
 
     timeline.sort(key=lambda item: item["timestamp"], reverse=True)
     return Response({"activity": timeline[:30]})
+
+
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def command_center_project_pipeline_status(request, project_id: int):
+    """Return full 18-stage pipeline status, progress, attempts, and audit history for a project."""
+    project = ProductionProject.objects.filter(pk=project_id).first()
+    if not project:
+        return Response({"detail": "Project not found."}, status=status.HTTP_404_NOT_FOUND)
+    return Response(ProductionOrchestrator().get_pipeline_status(project))

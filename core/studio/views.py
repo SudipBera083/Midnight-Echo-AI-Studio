@@ -1,13 +1,12 @@
 from datetime import date, timedelta
-from pathlib import Path
 from django.conf import settings
-from django.db import connection
-from django.db.models import Sum
-from django.http import FileResponse
+from django.contrib.auth import authenticate, login, logout
+from django.db import IntegrityError, connection, transaction
+from django.db.models import Max, Sum
 from django.utils import timezone
 import redis as redis_lib
-from rest_framework import status, viewsets
-from rest_framework.decorators import action, api_view
+from rest_framework import permissions, status, viewsets
+from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework.response import Response
 
 from agents.base import AgentContext
@@ -27,7 +26,12 @@ from agents.phase3 import (
 from agents.phase4 import VideoDirectorAgent, VideoProductionAgent
 from agents.phase5 import SEOAgent, ThumbnailAgent, ThumbnailValidationAgent, validate_seo_data
 from agents.phase6 import AnalyticsAgent, compute_performance_profile, sync_analytics_data
-from agents.publishing import PublishingAgent, convert_schedule_to_utc
+from agents.publishing import (
+    PublishingAgent,
+    convert_schedule_to_utc,
+    prepare_publishing_upload,
+    validate_publishing_readiness,
+)
 from agents.video_assembly import VideoAssemblyAgent, VideoValidationAgent
 from agents.registry import list_registered_agents
 from ai_providers.base import ProviderError, ProviderUnavailableError
@@ -37,7 +41,7 @@ from ai_providers.lyria_provider import LyriaMusicProvider
 from ai_providers.ollama_provider import OllamaProvider
 from ai_providers.veo_provider import VeoVideoProvider
 from ai_providers.youtube_analytics import YouTubeAnalyticsProvider
-from ai_providers.youtube_oauth import YouTubeOAuthManager
+from ai_providers.youtube_oauth import STATE_SETTING_KEY, TOKEN_SETTING_KEY, YouTubeOAuthManager
 from ai_providers.youtube_provider import YouTubeDataProvider
 from config.celery import app as celery_app
 from .models import (
@@ -69,6 +73,12 @@ from .models import (
     YouTubeVideo,
 )
 from .orchestrator import ProductionOrchestrator
+from .permissions import (
+    IsProjectOwnerOrOperator,
+    IsStudioOperator,
+    filter_queryset_for_user,
+    is_operator_user,
+)
 from .serializers import (
     AgentExecutionSerializer,
     AnalyticsInsightSerializer,
@@ -85,6 +95,7 @@ from .serializers import (
     PublishingJobSerializer,
     ResearchReportSerializer,
     SEODataSerializer,
+    SceneVisualShotSerializer,
     SongIdeaSerializer,
     SystemSettingSerializer,
     ThumbnailSerializer,
@@ -102,12 +113,21 @@ from .state_machine import (
     get_next_stage,
     transition_project,
 )
-from .storage import ensure_media_directories
+from .storage import ensure_media_directories, serve_protected_media
 
 
 class ProductionProjectViewSet(viewsets.ModelViewSet):
     queryset = ProductionProject.objects.all()
     serializer_class = ProductionProjectSerializer
+    permission_classes = [IsProjectOwnerOrOperator]
+
+    def get_queryset(self):
+        return filter_queryset_for_user(super().get_queryset(), self.request.user, project_lookup="")
+
+    def perform_create(self, serializer):
+        user = getattr(self.request, "user", None)
+        owner = user if (user and getattr(user, "is_authenticated", False)) else None
+        serializer.save(owner=owner)
 
     @action(detail=True, methods=["post"])
     def pause(self, request, pk=None):
@@ -338,7 +358,12 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
             }
         )
 
-    @action(detail=True, methods=["post"], url_path="approve-publishing")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="approve-publishing",
+        permission_classes=[permissions.IsAuthenticated, IsStudioOperator],
+    )
     def approve_publishing(self, request, pk=None):
         project = self.get_object()
         data = request.data if isinstance(request.data, dict) else {}
@@ -400,7 +425,12 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
         project.save(update_fields=["final_approved", "final_approved_at", "updated_at"])
         return Response(PublishingJobSerializer(job).data)
 
-    @action(detail=True, methods=["post"], url_path="publish")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="publish",
+        permission_classes=[permissions.IsAuthenticated, IsStudioOperator],
+    )
     def publish_video(self, request, pk=None):
         project = self.get_object()
         gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.YOUTUBE_UPLOAD)
@@ -518,7 +548,12 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
             }
         )
 
-    @action(detail=True, methods=["post"], url_path="approve-publishing")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="approve-publishing",
+        permission_classes=[permissions.IsAuthenticated, IsStudioOperator],
+    )
     def approve_publishing(self, request, pk=None):
         project = self.get_object()
         data = request.data if isinstance(request.data, dict) else {}
@@ -580,7 +615,12 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
         project.save(update_fields=["final_approved", "final_approved_at", "updated_at"])
         return Response(PublishingJobSerializer(job).data)
 
-    @action(detail=True, methods=["post"], url_path="publish")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="publish",
+        permission_classes=[permissions.IsAuthenticated, IsStudioOperator],
+    )
     def publish_video(self, request, pk=None):
         project = self.get_object()
         gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.YOUTUBE_UPLOAD)
@@ -680,7 +720,12 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
             }
         )
 
-    @action(detail=True, methods=["post"], url_path="approve-publishing")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="approve-publishing",
+        permission_classes=[permissions.IsAuthenticated, IsStudioOperator],
+    )
     def approve_publishing(self, request, pk=None):
         project = self.get_object()
         data = request.data if isinstance(request.data, dict) else {}
@@ -742,7 +787,12 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
         project.save(update_fields=["final_approved", "final_approved_at", "updated_at"])
         return Response(PublishingJobSerializer(job).data)
 
-    @action(detail=True, methods=["post"], url_path="publish")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="publish",
+        permission_classes=[permissions.IsAuthenticated, IsStudioOperator],
+    )
     def publish_video(self, request, pk=None):
         project = self.get_object()
         gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.YOUTUBE_UPLOAD)
@@ -939,7 +989,12 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
             }
         )
 
-    @action(detail=True, methods=["post"], url_path="approve-publishing")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="approve-publishing",
+        permission_classes=[permissions.IsAuthenticated, IsStudioOperator],
+    )
     def approve_publishing(self, request, pk=None):
         project = self.get_object()
         data = request.data if isinstance(request.data, dict) else {}
@@ -1001,7 +1056,12 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
         project.save(update_fields=["final_approved", "final_approved_at", "updated_at"])
         return Response(PublishingJobSerializer(job).data)
 
-    @action(detail=True, methods=["post"], url_path="publish")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="publish",
+        permission_classes=[permissions.IsAuthenticated, IsStudioOperator],
+    )
     def publish_video(self, request, pk=None):
         project = self.get_object()
         gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.YOUTUBE_UPLOAD)
@@ -1119,7 +1179,12 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
             }
         )
 
-    @action(detail=True, methods=["post"], url_path="approve-publishing")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="approve-publishing",
+        permission_classes=[permissions.IsAuthenticated, IsStudioOperator],
+    )
     def approve_publishing(self, request, pk=None):
         project = self.get_object()
         data = request.data if isinstance(request.data, dict) else {}
@@ -1181,7 +1246,12 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
         project.save(update_fields=["final_approved", "final_approved_at", "updated_at"])
         return Response(PublishingJobSerializer(job).data)
 
-    @action(detail=True, methods=["post"], url_path="publish")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="publish",
+        permission_classes=[permissions.IsAuthenticated, IsStudioOperator],
+    )
     def publish_video(self, request, pk=None):
         project = self.get_object()
         gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.YOUTUBE_UPLOAD)
@@ -1281,7 +1351,12 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
             }
         )
 
-    @action(detail=True, methods=["post"], url_path="approve-publishing")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="approve-publishing",
+        permission_classes=[permissions.IsAuthenticated, IsStudioOperator],
+    )
     def approve_publishing(self, request, pk=None):
         project = self.get_object()
         data = request.data if isinstance(request.data, dict) else {}
@@ -1343,7 +1418,12 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
         project.save(update_fields=["final_approved", "final_approved_at", "updated_at"])
         return Response(PublishingJobSerializer(job).data)
 
-    @action(detail=True, methods=["post"], url_path="publish")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="publish",
+        permission_classes=[permissions.IsAuthenticated, IsStudioOperator],
+    )
     def publish_video(self, request, pk=None):
         project = self.get_object()
         gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.YOUTUBE_UPLOAD)
@@ -1561,7 +1641,12 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
             }
         )
 
-    @action(detail=True, methods=["post"], url_path="approve-publishing")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="approve-publishing",
+        permission_classes=[permissions.IsAuthenticated, IsStudioOperator],
+    )
     def approve_publishing(self, request, pk=None):
         project = self.get_object()
         data = request.data if isinstance(request.data, dict) else {}
@@ -1623,7 +1708,12 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
         project.save(update_fields=["final_approved", "final_approved_at", "updated_at"])
         return Response(PublishingJobSerializer(job).data)
 
-    @action(detail=True, methods=["post"], url_path="publish")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="publish",
+        permission_classes=[permissions.IsAuthenticated, IsStudioOperator],
+    )
     def publish_video(self, request, pk=None):
         project = self.get_object()
         gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.YOUTUBE_UPLOAD)
@@ -1741,7 +1831,12 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
             }
         )
 
-    @action(detail=True, methods=["post"], url_path="approve-publishing")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="approve-publishing",
+        permission_classes=[permissions.IsAuthenticated, IsStudioOperator],
+    )
     def approve_publishing(self, request, pk=None):
         project = self.get_object()
         data = request.data if isinstance(request.data, dict) else {}
@@ -1803,7 +1898,12 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
         project.save(update_fields=["final_approved", "final_approved_at", "updated_at"])
         return Response(PublishingJobSerializer(job).data)
 
-    @action(detail=True, methods=["post"], url_path="publish")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="publish",
+        permission_classes=[permissions.IsAuthenticated, IsStudioOperator],
+    )
     def publish_video(self, request, pk=None):
         project = self.get_object()
         gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.YOUTUBE_UPLOAD)
@@ -1903,7 +2003,12 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
             }
         )
 
-    @action(detail=True, methods=["post"], url_path="approve-publishing")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="approve-publishing",
+        permission_classes=[permissions.IsAuthenticated, IsStudioOperator],
+    )
     def approve_publishing(self, request, pk=None):
         project = self.get_object()
         data = request.data if isinstance(request.data, dict) else {}
@@ -1965,7 +2070,12 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
         project.save(update_fields=["final_approved", "final_approved_at", "updated_at"])
         return Response(PublishingJobSerializer(job).data)
 
-    @action(detail=True, methods=["post"], url_path="publish")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="publish",
+        permission_classes=[permissions.IsAuthenticated, IsStudioOperator],
+    )
     def publish_video(self, request, pk=None):
         project = self.get_object()
         gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.YOUTUBE_UPLOAD)
@@ -1991,9 +2101,10 @@ class ProductionProjectViewSet(viewsets.ModelViewSet):
 class ResearchReportViewSet(viewsets.ModelViewSet):
     queryset = ResearchReport.objects.all()
     serializer_class = ResearchReportSerializer
+    permission_classes = [IsProjectOwnerOrOperator]
 
     def get_queryset(self):
-        qs = super().get_queryset()
+        qs = filter_queryset_for_user(super().get_queryset(), self.request.user, "project")
         project_id = self.request.query_params.get("project")
         return qs.filter(project_id=project_id) if project_id else qs
 
@@ -2001,9 +2112,10 @@ class ResearchReportViewSet(viewsets.ModelViewSet):
 class SongIdeaViewSet(viewsets.ModelViewSet):
     queryset = SongIdea.objects.all()
     serializer_class = SongIdeaSerializer
+    permission_classes = [IsProjectOwnerOrOperator]
 
     def get_queryset(self):
-        qs = super().get_queryset()
+        qs = filter_queryset_for_user(super().get_queryset(), self.request.user, "project")
         project_id = self.request.query_params.get("project")
         return qs.filter(project_id=project_id) if project_id else qs
 
@@ -2021,9 +2133,10 @@ class SongIdeaViewSet(viewsets.ModelViewSet):
 class LyricsVersionViewSet(viewsets.ModelViewSet):
     queryset = LyricsVersion.objects.all()
     serializer_class = LyricsVersionSerializer
+    permission_classes = [IsProjectOwnerOrOperator]
 
     def get_queryset(self):
-        qs = super().get_queryset()
+        qs = filter_queryset_for_user(super().get_queryset(), self.request.user, "project")
         project_id = self.request.query_params.get("project")
         return qs.filter(project_id=project_id) if project_id else qs
 
@@ -2196,7 +2309,12 @@ class LyricsVersionViewSet(viewsets.ModelViewSet):
             }
         )
 
-    @action(detail=True, methods=["post"], url_path="approve-publishing")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="approve-publishing",
+        permission_classes=[permissions.IsAuthenticated, IsStudioOperator],
+    )
     def approve_publishing(self, request, pk=None):
         project = self.get_object()
         data = request.data if isinstance(request.data, dict) else {}
@@ -2258,7 +2376,12 @@ class LyricsVersionViewSet(viewsets.ModelViewSet):
         project.save(update_fields=["final_approved", "final_approved_at", "updated_at"])
         return Response(PublishingJobSerializer(job).data)
 
-    @action(detail=True, methods=["post"], url_path="publish")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="publish",
+        permission_classes=[permissions.IsAuthenticated, IsStudioOperator],
+    )
     def publish_video(self, request, pk=None):
         project = self.get_object()
         gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.YOUTUBE_UPLOAD)
@@ -2376,7 +2499,12 @@ class LyricsVersionViewSet(viewsets.ModelViewSet):
             }
         )
 
-    @action(detail=True, methods=["post"], url_path="approve-publishing")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="approve-publishing",
+        permission_classes=[permissions.IsAuthenticated, IsStudioOperator],
+    )
     def approve_publishing(self, request, pk=None):
         project = self.get_object()
         data = request.data if isinstance(request.data, dict) else {}
@@ -2438,7 +2566,12 @@ class LyricsVersionViewSet(viewsets.ModelViewSet):
         project.save(update_fields=["final_approved", "final_approved_at", "updated_at"])
         return Response(PublishingJobSerializer(job).data)
 
-    @action(detail=True, methods=["post"], url_path="publish")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="publish",
+        permission_classes=[permissions.IsAuthenticated, IsStudioOperator],
+    )
     def publish_video(self, request, pk=None):
         project = self.get_object()
         gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.YOUTUBE_UPLOAD)
@@ -2538,7 +2671,12 @@ class LyricsVersionViewSet(viewsets.ModelViewSet):
             }
         )
 
-    @action(detail=True, methods=["post"], url_path="approve-publishing")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="approve-publishing",
+        permission_classes=[permissions.IsAuthenticated, IsStudioOperator],
+    )
     def approve_publishing(self, request, pk=None):
         project = self.get_object()
         data = request.data if isinstance(request.data, dict) else {}
@@ -2600,7 +2738,12 @@ class LyricsVersionViewSet(viewsets.ModelViewSet):
         project.save(update_fields=["final_approved", "final_approved_at", "updated_at"])
         return Response(PublishingJobSerializer(job).data)
 
-    @action(detail=True, methods=["post"], url_path="publish")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="publish",
+        permission_classes=[permissions.IsAuthenticated, IsStudioOperator],
+    )
     def publish_video(self, request, pk=None):
         project = self.get_object()
         gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.YOUTUBE_UPLOAD)
@@ -2624,7 +2767,14 @@ class LyricsVersionViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=["post"])
     def approve(self, request, pk=None):
+        from agents.phase3 import is_placeholder_lyrics
+
         lyrics_version = self.get_object()
+        if is_placeholder_lyrics(lyrics_version):
+            return Response(
+                {"detail": "Placeholder lyrics cannot be approved as genuine content."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         force = bool((request.data or {}).get("force", False)) if isinstance(request.data, dict) else False
         has_passed = lyrics_version.validations.filter(passed=True).exists()
         if not has_passed and not force:
@@ -2632,18 +2782,36 @@ class LyricsVersionViewSet(viewsets.ModelViewSet):
                 {"detail": "LyricsVersion has not passed critic validation (score >= 85). Pass force=true to override."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        lyrics_version.project.lyrics_versions.update(is_approved=False)
-        lyrics_version.is_approved = True
-        lyrics_version.save(update_fields=["is_approved", "updated_at"])
+        with transaction.atomic():
+            project = lyrics_version.project
+            project.lyrics_versions.update(is_approved=False)
+            lyrics_version.is_approved = True
+            lyrics_version.save(update_fields=["is_approved", "updated_at"])
+
+            # Relink only same-project MusicGeneration records currently pointing
+            # to placeholder lyrics; never touch genuine lyrics or other projects.
+            placeholder_lv_ids = [
+                lv.pk
+                for lv in project.lyrics_versions.exclude(pk=lyrics_version.pk)
+                if is_placeholder_lyrics(lv)
+            ]
+            if placeholder_lv_ids:
+                project.music_generations.filter(
+                    lyrics_version_id__in=placeholder_lv_ids
+                ).update(
+                    lyrics_version=lyrics_version,
+                    updated_at=timezone.now(),
+                )
         return Response(self.get_serializer(lyrics_version).data)
 
 
 class LyricsValidationViewSet(viewsets.ModelViewSet):
     queryset = LyricsValidation.objects.all()
     serializer_class = LyricsValidationSerializer
+    permission_classes = [IsProjectOwnerOrOperator]
 
     def get_queryset(self):
-        qs = super().get_queryset()
+        qs = filter_queryset_for_user(super().get_queryset(), self.request.user, "lyrics_version__project")
         lyrics_id = self.request.query_params.get("lyrics_version")
         return qs.filter(lyrics_version_id=lyrics_id) if lyrics_id else qs
 
@@ -2651,9 +2819,10 @@ class LyricsValidationViewSet(viewsets.ModelViewSet):
 class MusicGenerationViewSet(viewsets.ModelViewSet):
     queryset = MusicGeneration.objects.all()
     serializer_class = MusicGenerationSerializer
+    permission_classes = [IsProjectOwnerOrOperator]
 
     def get_queryset(self):
-        qs = super().get_queryset()
+        qs = filter_queryset_for_user(super().get_queryset(), self.request.user, "project")
         project_id = self.request.query_params.get("project")
         return qs.filter(project_id=project_id) if project_id else qs
 
@@ -2738,9 +2907,9 @@ class MusicGenerationViewSet(viewsets.ModelViewSet):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
             user = getattr(request, "user", None)
-            if not user or not user.is_authenticated or not user.is_staff:
+            if not is_operator_user(user):
                 return Response(
-                    {"detail": "Force approval requires an authenticated staff user."},
+                    {"detail": "Force approval requires an authenticated staff/operator user."},
                     status=status.HTTP_403_FORBIDDEN,
                 )
             if not reason:
@@ -2785,23 +2954,25 @@ class MusicGenerationViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=["get"])
     def audio(self, request, pk=None):
-        """Protected media delivery endpoint with strict path-traversal validation."""
+        """Protected media delivery endpoint with ownership/RBAC and path-traversal validation."""
         generation = self.get_object()
         if not generation.audio_file_path:
             return Response({"detail": "No audio file attached to this generation."}, status=status.HTTP_404_NOT_FOUND)
-        audio_root = (Path(settings.MEDIA_ROOT) / "audio").resolve()
-        target = Path(generation.audio_file_path).resolve()
-        if not target.is_relative_to(audio_root) or not target.exists() or not target.is_file():
-            return Response({"detail": "Audio file not accessible."}, status=status.HTTP_404_NOT_FOUND)
-        return FileResponse(open(target, "rb"), content_type=generation.mime_type or "audio/wav")
+        return serve_protected_media(
+            category="audio",
+            file_path=generation.audio_file_path,
+            content_type=generation.mime_type or "audio/wav",
+            not_found_detail="Audio file not accessible.",
+        )
 
 
 class AudioValidationViewSet(viewsets.ModelViewSet):
     queryset = AudioValidation.objects.all()
     serializer_class = AudioValidationSerializer
+    permission_classes = [IsProjectOwnerOrOperator]
 
     def get_queryset(self):
-        qs = super().get_queryset()
+        qs = filter_queryset_for_user(super().get_queryset(), self.request.user, "music_generation__project")
         gen_id = self.request.query_params.get("music_generation")
         return qs.filter(music_generation_id=gen_id) if gen_id else qs
 
@@ -2809,9 +2980,10 @@ class AudioValidationViewSet(viewsets.ModelViewSet):
 class VideoStoryboardViewSet(viewsets.ModelViewSet):
     queryset = VideoStoryboard.objects.all()
     serializer_class = VideoStoryboardSerializer
+    permission_classes = [IsProjectOwnerOrOperator]
 
     def get_queryset(self):
-        qs = super().get_queryset()
+        qs = filter_queryset_for_user(super().get_queryset(), self.request.user, "project")
         project_id = self.request.query_params.get("project")
         return qs.filter(project_id=project_id) if project_id else qs
 
@@ -2819,6 +2991,10 @@ class VideoStoryboardViewSet(viewsets.ModelViewSet):
 class VideoSceneViewSet(viewsets.ModelViewSet):
     queryset = VideoScene.objects.all()
     serializer_class = VideoSceneSerializer
+    permission_classes = [IsProjectOwnerOrOperator]
+
+    def get_queryset(self):
+        return filter_queryset_for_user(super().get_queryset(), self.request.user, "storyboard__project")
 
     @action(detail=True, methods=["post"])
     def regenerate(self, request, pk=None):
@@ -2902,7 +3078,12 @@ class VideoSceneViewSet(viewsets.ModelViewSet):
             }
         )
 
-    @action(detail=True, methods=["post"], url_path="approve-publishing")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="approve-publishing",
+        permission_classes=[permissions.IsAuthenticated, IsStudioOperator],
+    )
     def approve_publishing(self, request, pk=None):
         project = self.get_object()
         data = request.data if isinstance(request.data, dict) else {}
@@ -2964,7 +3145,12 @@ class VideoSceneViewSet(viewsets.ModelViewSet):
         project.save(update_fields=["final_approved", "final_approved_at", "updated_at"])
         return Response(PublishingJobSerializer(job).data)
 
-    @action(detail=True, methods=["post"], url_path="publish")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="publish",
+        permission_classes=[permissions.IsAuthenticated, IsStudioOperator],
+    )
     def publish_video(self, request, pk=None):
         project = self.get_object()
         gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.YOUTUBE_UPLOAD)
@@ -2990,9 +3176,10 @@ class VideoSceneViewSet(viewsets.ModelViewSet):
 class VideoGenerationViewSet(viewsets.ModelViewSet):
     queryset = VideoGeneration.objects.all()
     serializer_class = VideoGenerationSerializer
+    permission_classes = [IsProjectOwnerOrOperator]
 
     def get_queryset(self):
-        qs = super().get_queryset()
+        qs = filter_queryset_for_user(super().get_queryset(), self.request.user, "project")
         project_id = self.request.query_params.get("project")
         return qs.filter(project_id=project_id) if project_id else qs
 
@@ -3072,7 +3259,12 @@ class VideoGenerationViewSet(viewsets.ModelViewSet):
             }
         )
 
-    @action(detail=True, methods=["post"], url_path="approve-publishing")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="approve-publishing",
+        permission_classes=[permissions.IsAuthenticated, IsStudioOperator],
+    )
     def approve_publishing(self, request, pk=None):
         project = self.get_object()
         data = request.data if isinstance(request.data, dict) else {}
@@ -3134,7 +3326,12 @@ class VideoGenerationViewSet(viewsets.ModelViewSet):
         project.save(update_fields=["final_approved", "final_approved_at", "updated_at"])
         return Response(PublishingJobSerializer(job).data)
 
-    @action(detail=True, methods=["post"], url_path="publish")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="publish",
+        permission_classes=[permissions.IsAuthenticated, IsStudioOperator],
+    )
     def publish_video(self, request, pk=None):
         project = self.get_object()
         gate_ok, gate_err = check_prerequisite_gate(project, PipelineState.YOUTUBE_UPLOAD)
@@ -3194,19 +3391,21 @@ class VideoGenerationViewSet(viewsets.ModelViewSet):
         vg = self.get_object()
         if not vg.output_file_path:
             return Response({"detail": "No video file attached."}, status=status.HTTP_404_NOT_FOUND)
-        video_root = (Path(settings.MEDIA_ROOT) / "final_videos").resolve()
-        target = Path(vg.output_file_path).resolve()
-        if not target.is_relative_to(video_root) or not target.exists() or not target.is_file():
-            return Response({"detail": "Video file not accessible."}, status=status.HTTP_404_NOT_FOUND)
-        return FileResponse(open(target, "rb"), content_type="video/mp4")
+        return serve_protected_media(
+            category="final_videos",
+            file_path=vg.output_file_path,
+            content_type="video/mp4",
+            not_found_detail="Video file not accessible.",
+        )
 
 
 class VideoValidationViewSet(viewsets.ModelViewSet):
     queryset = VideoValidation.objects.all()
     serializer_class = VideoValidationSerializer
+    permission_classes = [IsProjectOwnerOrOperator]
 
     def get_queryset(self):
-        qs = super().get_queryset()
+        qs = filter_queryset_for_user(super().get_queryset(), self.request.user, "video_generation__project")
         vg_id = self.request.query_params.get("video_generation")
         return qs.filter(video_generation_id=vg_id) if vg_id else qs
 
@@ -3214,9 +3413,10 @@ class VideoValidationViewSet(viewsets.ModelViewSet):
 class ThumbnailViewSet(viewsets.ModelViewSet):
     queryset = Thumbnail.objects.all()
     serializer_class = ThumbnailSerializer
+    permission_classes = [IsProjectOwnerOrOperator]
 
     def get_queryset(self):
-        qs = super().get_queryset()
+        qs = filter_queryset_for_user(super().get_queryset(), self.request.user, "project")
         project_id = self.request.query_params.get("project")
         return qs.filter(project_id=project_id) if project_id else qs
 
@@ -3255,19 +3455,21 @@ class ThumbnailViewSet(viewsets.ModelViewSet):
         thumb = self.get_object()
         if not thumb.file_path:
             return Response({"detail": "No thumbnail image file."}, status=status.HTTP_404_NOT_FOUND)
-        thumb_root = (Path(settings.MEDIA_ROOT) / "thumbnails").resolve()
-        target = Path(thumb.file_path).resolve()
-        if not target.is_relative_to(thumb_root) or not target.exists() or not target.is_file():
-            return Response({"detail": "Thumbnail file not accessible."}, status=status.HTTP_404_NOT_FOUND)
-        return FileResponse(open(target, "rb"), content_type=thumb.mime_type or "image/png")
+        return serve_protected_media(
+            category="thumbnails",
+            file_path=thumb.file_path,
+            content_type=thumb.mime_type or "image/png",
+            not_found_detail="Thumbnail file not accessible.",
+        )
 
 
 class SEODataViewSet(viewsets.ModelViewSet):
     queryset = SEOData.objects.all()
     serializer_class = SEODataSerializer
+    permission_classes = [IsProjectOwnerOrOperator]
 
     def get_queryset(self):
-        qs = super().get_queryset()
+        qs = filter_queryset_for_user(super().get_queryset(), self.request.user, "project")
         project_id = self.request.query_params.get("project")
         return qs.filter(project_id=project_id) if project_id else qs
 
@@ -3295,11 +3497,25 @@ class SEODataViewSet(viewsets.ModelViewSet):
 class PublishingJobViewSet(viewsets.ModelViewSet):
     queryset = PublishingJob.objects.all()
     serializer_class = PublishingJobSerializer
+    permission_classes = [permissions.IsAuthenticated, IsStudioOperator]
 
     def get_queryset(self):
         qs = super().get_queryset()
         project_id = self.request.query_params.get("project")
         return qs.filter(project_id=project_id) if project_id else qs
+
+    @action(detail=True, methods=["get"])
+    def readiness(self, request, pk=None):
+        job = self.get_object()
+        return Response(validate_publishing_readiness(job))
+
+    @action(detail=True, methods=["post"])
+    def prepare(self, request, pk=None):
+        job = self.get_object()
+        actor = getattr(getattr(request, "user", None), "username", "") or "studio_operator"
+        result = prepare_publishing_upload(job, actor=actor)
+        code = status.HTTP_200_OK if result["prepared"] else status.HTTP_400_BAD_REQUEST
+        return Response(result, status=code)
 
     @action(detail=True, methods=["post"])
     def retry(self, request, pk=None):
@@ -3321,29 +3537,91 @@ class PublishingJobViewSet(viewsets.ModelViewSet):
 class YouTubeVideoViewSet(viewsets.ModelViewSet):
     queryset = YouTubeVideo.objects.all()
     serializer_class = YouTubeVideoSerializer
+    permission_classes = [permissions.IsAuthenticated, IsStudioOperator]
 
 
 class AnalyticsSnapshotViewSet(viewsets.ModelViewSet):
     queryset = AnalyticsSnapshot.objects.all()
     serializer_class = AnalyticsSnapshotSerializer
+    permission_classes = [permissions.IsAuthenticated, IsStudioOperator]
 
 
 class AgentExecutionViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = AgentExecution.objects.all()
     serializer_class = AgentExecutionSerializer
+    permission_classes = [permissions.IsAuthenticated, IsStudioOperator]
 
 
 class ProviderConfigurationViewSet(viewsets.ModelViewSet):
     queryset = ProviderConfiguration.objects.all()
     serializer_class = ProviderConfigurationSerializer
+    permission_classes = [permissions.IsAuthenticated, IsStudioOperator]
 
 
 class SystemSettingViewSet(viewsets.ModelViewSet):
     queryset = SystemSetting.objects.all()
     serializer_class = SystemSettingSerializer
+    permission_classes = [permissions.IsAuthenticated, IsStudioOperator]
+
+    def get_queryset(self):
+        return super().get_queryset().exclude(key__in=[TOKEN_SETTING_KEY, STATE_SETTING_KEY])
 
 
 @api_view(["GET"])
+@permission_classes([permissions.AllowAny])
+def healthz(request):
+    """Minimal unauthenticated liveness probe for Docker/reverse-proxy healthchecks."""
+    return Response({"status": "ok"})
+
+
+@api_view(["POST"])
+@permission_classes([permissions.AllowAny])
+def auth_login(request):
+    """Authenticate an operator or studio user via Django session auth."""
+    data = request.data if isinstance(request.data, dict) else {}
+    username = str(data.get("username", "")).strip()
+    password = str(data.get("password", ""))
+    user = authenticate(request, username=username, password=password)
+    if user is None or not user.is_active:
+        return Response({"detail": "Invalid credentials."}, status=status.HTTP_401_UNAUTHORIZED)
+    login(request, user)
+    return Response(
+        {
+            "id": user.pk,
+            "username": user.username,
+            "is_staff": user.is_staff,
+            "is_superuser": user.is_superuser,
+            "is_operator": is_operator_user(user),
+        }
+    )
+
+
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated])
+def auth_logout(request):
+    """Terminate the current authenticated session."""
+    logout(request)
+    return Response({"status": "logged_out"})
+
+
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated])
+def auth_me(request):
+    """Return the authenticated user's identity and operator role flags."""
+    user = request.user
+    return Response(
+        {
+            "id": user.pk,
+            "username": user.username,
+            "is_staff": user.is_staff,
+            "is_superuser": user.is_superuser,
+            "is_operator": is_operator_user(user),
+        }
+    )
+
+
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
 def dashboard_overview(request):
     """Aggregate overview metrics, pipeline stages, and recent activity."""
     ensure_media_directories()
@@ -3387,294 +3665,585 @@ def dashboard_overview(request):
 
 
 @api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
 def agents_registry(request):
     """List all 13 registered AI agents and their Phase 1 status."""
     return Response({"agents": list_registered_agents()})
 
 
 @api_view(["GET"])
-def system_health(request):
-    """Check real-time connectivity for Database, Redis, Celery, Ollama, and Gemini."""
-    # 1. Database
-    db_status = {"status": "online", "engine": settings.DATABASES["default"]["ENGINE"]}
-    try:
-        connection.ensure_connection()
-    except Exception as exc:
-        db_status = {"status": "offline", "error": str(exc)}
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def gemini_workspace_detail(request, project_id: int):
+    """Return Gemini Creative Workspace prompt history and manually imported assets."""
+    from .gemini_workspace import get_gemini_workspace_state
 
-    # 2. Redis
-    redis_status = {"status": "offline", "url": settings.CELERY_BROKER_URL}
-    try:
-        client = redis_lib.Redis.from_url(settings.CELERY_BROKER_URL, socket_connect_timeout=2)
-        if client.ping():
-            redis_status = {"status": "online", "url": settings.CELERY_BROKER_URL}
-    except Exception as exc:
-        redis_status = {"status": "offline", "url": settings.CELERY_BROKER_URL, "error": str(exc)}
+    project = ProductionProject.objects.filter(pk=project_id).first()
+    if not project:
+        return Response({"detail": "Project not found."}, status=status.HTTP_404_NOT_FOUND)
+    return Response(get_gemini_workspace_state(project))
 
-    # 3. Celery workers
-    celery_status = {"status": "offline", "workers": []}
-    if redis_status["status"] == "online":
+
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def gemini_workspace_generate_prompt(request, project_id: int):
+    """Generate a self-contained, copy-paste-ready prompt for Gemini (Google AI Pro)."""
+    from .gemini_workspace import generate_gemini_prompt
+
+    project = ProductionProject.objects.filter(pk=project_id).first()
+    if not project:
+        return Response({"detail": "Project not found."}, status=status.HTTP_404_NOT_FOUND)
+    data = request.data if isinstance(request.data, dict) else {}
+    prompt_type = str(data.get("prompt_type", "")).strip()
+    language = data.get("language")
+    extra_instructions = str(data.get("extra_instructions", "") or "")
+    actor = getattr(getattr(request, "user", None), "username", "") or "studio_operator"
+    try:
+        record = generate_gemini_prompt(
+            project,
+            prompt_type,
+            language=str(language).strip() if language else None,
+            extra_instructions=extra_instructions,
+            actor=actor,
+        )
+        return Response(record, status=status.HTTP_201_CREATED)
+    except ValueError as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def gemini_workspace_mark_copied(request, project_id: int):
+    """Record a prompt copy event in project prompt history."""
+    from .gemini_workspace import mark_prompt_copied
+
+    project = ProductionProject.objects.filter(pk=project_id).first()
+    if not project:
+        return Response({"detail": "Project not found."}, status=status.HTTP_404_NOT_FOUND)
+    data = request.data if isinstance(request.data, dict) else {}
+    prompt_id = str(data.get("prompt_id", "")).strip()
+    if not prompt_id:
+        return Response({"detail": "prompt_id is required."}, status=status.HTTP_400_BAD_REQUEST)
+    try:
+        return Response(mark_prompt_copied(project, prompt_id))
+    except ValueError as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_404_NOT_FOUND)
+
+
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def gemini_workspace_update_prompt_status(request, project_id: int):
+    """Update external-generation status metadata for a saved Gemini Workspace prompt."""
+    from .gemini_workspace import update_prompt_generation_status
+
+    project = ProductionProject.objects.filter(pk=project_id).first()
+    if not project:
+        return Response({"detail": "Project not found."}, status=status.HTTP_404_NOT_FOUND)
+    data = request.data if isinstance(request.data, dict) else {}
+    prompt_id = str(data.get("prompt_id", "")).strip()
+    generation_status = str(data.get("generation_status", "")).strip()
+    status_note = str(data.get("status_note", "") or "")
+    if not prompt_id:
+        return Response({"detail": "prompt_id is required."}, status=status.HTTP_400_BAD_REQUEST)
+    try:
+        updated = update_prompt_generation_status(
+            project,
+            prompt_id,
+            generation_status=generation_status,
+            status_note=status_note,
+        )
+        return Response(updated, status=status.HTTP_200_OK)
+    except ValueError as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+    except LookupError as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_404_NOT_FOUND)
+
+
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def import_scene_visual_shot(request, project_id: int, scene_id: int):
+    """Import a still image (PNG/JPG/JPEG/WebP) as a SceneVisualShot on a project VideoScene."""
+    import math
+    from pathlib import Path
+    import uuid
+    from PIL import Image, UnidentifiedImageError
+    from .models import MotionEffect, SceneVisualShot, ShotTransitionType
+    from .storage import get_project_artifact_path
+
+    project = ProductionProject.objects.filter(pk=project_id).first()
+    if not project:
+        return Response({"detail": "Project not found."}, status=status.HTTP_404_NOT_FOUND)
+
+    scene = (
+        VideoScene.objects.select_related("storyboard")
+        .filter(pk=scene_id, storyboard__project=project)
+        .first()
+    )
+    if not scene:
+        return Response(
+            {"detail": "VideoScene not found for this project."},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+
+    file_obj = request.FILES.get("file") if hasattr(request, "FILES") else None
+    if file_obj is None:
+        return Response({"detail": "An image file upload is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+    allowed_exts = {".png", ".jpg", ".jpeg", ".webp"}
+    orig_name = Path(getattr(file_obj, "name", "shot.png") or "shot.png").name
+    ext = Path(orig_name).suffix.lower()
+    if ext not in allowed_exts:
+        return Response(
+            {"detail": f"Unsupported image format '{ext}'. Allowed: .png, .jpg, .jpeg, .webp."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    max_bytes = 10 * 1024 * 1024  # 10 MB
+    declared_size = getattr(file_obj, "size", None)
+    if declared_size is not None and declared_size > max_bytes:
+        return Response(
+            {"detail": f"Uploaded image exceeds maximum allowed size ({max_bytes} bytes)."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    data = request.data
+    motion_effect = str(data.get("motion_effect") or MotionEffect.ZOOM_IN).strip().lower()
+    if motion_effect not in MotionEffect.values:
+        return Response(
+            {"detail": f"Unsupported motion_effect '{motion_effect}'. Allowed: {', '.join(MotionEffect.values)}."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    transition_type = str(data.get("transition_type") or ShotTransitionType.FADE).strip().lower()
+    if transition_type not in ShotTransitionType.values:
+        return Response(
+            {"detail": f"Unsupported transition_type '{transition_type}'. Allowed: {', '.join(ShotTransitionType.values)}."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    try:
+        duration_seconds = float(data.get("duration_seconds") if data.get("duration_seconds") not in (None, "") else 5.0)
+    except (TypeError, ValueError):
+        return Response({"detail": "duration_seconds must be a positive number."}, status=status.HTTP_400_BAD_REQUEST)
+    if not math.isfinite(duration_seconds) or duration_seconds <= 0.0:
+        return Response({"detail": "duration_seconds must be a positive number."}, status=status.HTTP_400_BAD_REQUEST)
+
+    default_trans_dur = 0.0 if transition_type == ShotTransitionType.CUT else 0.5
+    try:
+        transition_duration = float(
+            data.get("transition_duration") if data.get("transition_duration") not in (None, "") else default_trans_dur
+        )
+    except (TypeError, ValueError):
+        return Response({"detail": "transition_duration must be a non-negative number."}, status=status.HTTP_400_BAD_REQUEST)
+    if not math.isfinite(transition_duration) or transition_duration < 0.0 or transition_duration >= duration_seconds:
+        return Response(
+            {"detail": "transition_duration must be >= 0 and less than duration_seconds."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    raw_shot_num = data.get("shot_number")
+    explicit_shot_num: int | None = None
+    if raw_shot_num is not None and str(raw_shot_num).strip() != "":
+        if isinstance(raw_shot_num, bool):
+            return Response({"detail": "shot_number must be a positive integer."}, status=status.HTTP_400_BAD_REQUEST)
         try:
-            inspector = celery_app.control.inspect(timeout=1.5)
-            ping_result = inspector.ping() or {}
-            workers = list(ping_result.keys())
-            celery_status = {
-                "status": "online" if workers else "no_workers",
-                "workers": workers,
-            }
-        except Exception as exc:
-            celery_status = {"status": "offline", "workers": [], "error": str(exc)}
+            explicit_shot_num = int(raw_shot_num)
+        except (TypeError, ValueError):
+            return Response({"detail": "shot_number must be a positive integer."}, status=status.HTTP_400_BAD_REQUEST)
+        if explicit_shot_num <= 0:
+            return Response({"detail": "shot_number must be a positive integer."}, status=status.HTTP_400_BAD_REQUEST)
 
-    # 4. Ollama
-    ollama_status = OllamaProvider().check_health()
+    # Read and validate image bytes before touching project storage
+    raw_bytes = bytearray()
+    if hasattr(file_obj, "chunks"):
+        for chunk in file_obj.chunks():
+            raw_bytes.extend(chunk)
+            if len(raw_bytes) > max_bytes:
+                return Response(
+                    {"detail": f"Uploaded image exceeds maximum allowed size ({max_bytes} bytes)."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+    else:
+        raw_bytes.extend(file_obj.read())
+        if len(raw_bytes) > max_bytes:
+            return Response(
+                {"detail": f"Uploaded image exceeds maximum allowed size ({max_bytes} bytes)."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+    if not raw_bytes:
+        return Response({"detail": "Uploaded image file is empty."}, status=status.HTTP_400_BAD_REQUEST)
 
-    # 5. Gemini
-    gemini_status = GeminiProvider().check_health()
+    import io
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            img.verify()
+        with Image.open(io.BytesIO(raw_bytes)) as img2:
+            width, height = img2.size
+            img_format = (img2.format or "").upper()
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        return Response({"detail": f"Invalid image file: {exc}"}, status=status.HTTP_400_BAD_REQUEST)
 
-    # 6. YouTube Data API v3
-    youtube_status = YouTubeDataProvider().check_health()
+    if width < 320 or height < 180:
+        return Response(
+            {"detail": f"Image dimensions ({width}x{height}) are below minimum 320x180."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
 
-    # 7. Google Lyria
-    lyria_status = LyriaMusicProvider().check_health()
+    mime_map = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+    }
+    mime_type = mime_map.get(ext, f"image/{img_format.lower()}" if img_format else "image/png")
 
-    # 8. Google Veo & Image Gen
-    veo_status = VeoVideoProvider().check_health()
-    image_status = GeminiImageProvider().check_health()
-    youtube_oauth_status = YouTubeOAuthManager().get_connection_status()
-    youtube_analytics_status = YouTubeAnalyticsProvider().check_health()
+    dest_path: Path | None = None
+    try:
+        with transaction.atomic():
+            locked_scene = VideoScene.objects.select_for_update().get(pk=scene.pk)
+            if explicit_shot_num is not None:
+                if locked_scene.visual_shots.filter(shot_number=explicit_shot_num).exists():
+                    return Response(
+                        {"detail": f"Shot number {explicit_shot_num} already exists on VideoScene #{locked_scene.pk}."},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                shot_number = explicit_shot_num
+            else:
+                max_shot = locked_scene.visual_shots.aggregate(m=Max("shot_number"))["m"] or 0
+                shot_number = max_shot + 1
 
-    return Response(
+            dest_path = get_project_artifact_path(
+                "scene_images",
+                project.production_id,
+                f"scene{locked_scene.scene_number}_shot{shot_number}_{uuid.uuid4().hex[:8]}_{orig_name}",
+            )
+            dest_path.write_bytes(bytes(raw_bytes))
+
+            shot = SceneVisualShot.objects.create(
+                video_scene=locked_scene,
+                shot_number=shot_number,
+                image_path=str(dest_path),
+                prompt_text=str(data.get("prompt_text") or "").strip(),
+                duration_seconds=round(duration_seconds, 3),
+                motion_effect=motion_effect,
+                transition_type=transition_type,
+                transition_duration=round(transition_duration, 3),
+                source=str(data.get("source") or "gemini_manual_import").strip()[:64],
+                width=width,
+                height=height,
+                file_size_bytes=len(raw_bytes),
+                mime_type=mime_type,
+                is_approved=False,
+            )
+    except IntegrityError:
+        if dest_path is not None:
+            dest_path.unlink(missing_ok=True)
+        return Response(
+            {"detail": "Duplicate shot number conflict on this VideoScene."},
+            status=status.HTTP_409_CONFLICT,
+        )
+
+    payload = SceneVisualShotSerializer(shot).data
+    payload.update(
         {
-            "database": db_status,
-            "redis": redis_status,
-            "celery": celery_status,
-            "ollama": ollama_status,
-            "gemini": gemini_status,
-            "youtube": youtube_status,
-            "youtube_oauth": youtube_oauth_status,
-            "youtube_analytics": youtube_analytics_status,
-            "lyria": lyria_status,
-            "veo": veo_status,
-            "image_gen": image_status,
+            "project_id": project.pk,
+            "storyboard_id": scene.storyboard_id,
+            "requires_approval": True,
         }
     )
+    return Response(payload, status=status.HTTP_201_CREATED)
 
 
 @api_view(["GET"])
-def youtube_connection_status(request):
-    return Response(YouTubeOAuthManager().get_connection_status())
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def serve_scene_shot_media(request, project_id: int, scene_id: int, shot_id: int):
+    """Serve a protected SceneVisualShot image file safely."""
+    from .models import SceneVisualShot
 
-
-@api_view(["POST"])
-def youtube_connect(request):
-    try:
-        return Response(YouTubeOAuthManager().create_authorization_url())
-    except (ProviderUnavailableError, ProviderError) as exc:
-        return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
-
-
-@api_view(["GET"])
-def youtube_oauth_callback(request):
-    code = request.query_params.get("code", "")
-    state = request.query_params.get("state", "")
-    if not code or not state:
-        return Response({"detail": "Missing code or state parameter."}, status=status.HTTP_400_BAD_REQUEST)
-    try:
-        return Response(YouTubeOAuthManager().exchange_code(code=code, state=state))
-    except (ProviderUnavailableError, ProviderError) as exc:
-        return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
-
-
-@api_view(["POST"])
-def youtube_disconnect(request):
-    return Response(YouTubeOAuthManager().disconnect())
-
-
-def _parse_date_range(request) -> tuple[date, date]:
-    end_str = request.query_params.get("end_date") or (request.data.get("end_date") if isinstance(request.data, dict) else None)
-    start_str = request.query_params.get("start_date") or (request.data.get("start_date") if isinstance(request.data, dict) else None)
-    end_d = date.fromisoformat(end_str) if end_str else timezone.now().date()
-    start_d = date.fromisoformat(start_str) if start_str else (end_d - timedelta(days=30))
-    return start_d, end_d
-
-
-@api_view(["GET"])
-def analytics_overview(request):
-    start_d, end_d = _parse_date_range(request)
-    qs = DailyAnalyticsRecord.objects.filter(
-        youtube_video__isnull=True, record_date__gte=start_d, record_date__lte=end_d
+    shot = (
+        SceneVisualShot.objects.select_related("video_scene__storyboard__project")
+        .filter(
+            pk=shot_id,
+            video_scene_id=scene_id,
+            video_scene__storyboard__project_id=project_id,
+        )
+        .first()
     )
-    agg = qs.aggregate(
-        total_views=Sum("views"),
-        total_watch_time_minutes=Sum("watch_time_minutes"),
-        total_likes=Sum("likes"),
-        total_comments=Sum("comments"),
-        total_shares=Sum("shares"),
-        subscribers_gained=Sum("subscribers_gained"),
-        subscribers_lost=Sum("subscribers_lost"),
-    )
-    avg_dur_vals = [r.average_view_duration_seconds for r in qs if r.average_view_duration_seconds is not None]
-    avg_pct_vals = [r.average_view_percentage for r in qs if r.average_view_percentage is not None]
-
-    return Response(
-        {
-            "start_date": start_d.isoformat(),
-            "end_date": end_d.isoformat(),
-            "record_count": qs.count(),
-            "integration": YouTubeAnalyticsProvider().check_health(),
-            "metrics": {
-                **agg,
-                "average_view_duration_seconds": round(sum(avg_dur_vals) / len(avg_dur_vals), 2) if avg_dur_vals else None,
-                "average_view_percentage": round(sum(avg_pct_vals) / len(avg_pct_vals), 2) if avg_pct_vals else None,
-            },
-        }
+    if not shot:
+        return Response({"detail": "Shot not found."}, status=status.HTTP_404_NOT_FOUND)
+    return serve_protected_media(
+        category="scene_images",
+        file_path=shot.image_path,
+        content_type=shot.mime_type or "image/png",
+        not_found_detail="Shot image file not accessible.",
     )
 
 
-@api_view(["GET"])
-def analytics_channel(request):
-    start_d, end_d = _parse_date_range(request)
-    qs = DailyAnalyticsRecord.objects.filter(
-        youtube_video__isnull=True, record_date__gte=start_d, record_date__lte=end_d
-    ).order_by("record_date")
-    return Response({"records": DailyAnalyticsRecordSerializer(qs, many=True).data})
+@api_view(["GET", "POST"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def render_scene_motion(request, project_id: int, scene_id: int):
+    """Dispatch or inspect async Celery FFmpeg motion rendering for a VideoScene's shots."""
+    from .tasks import render_scene_motion_task
 
+    project = ProductionProject.objects.filter(pk=project_id).first()
+    if not project:
+        return Response({"detail": "Project not found."}, status=status.HTTP_404_NOT_FOUND)
 
-@api_view(["GET"])
-def analytics_videos(request):
-    fmt = request.query_params.get("format")
-    lang = request.query_params.get("language")
-    videos_qs = YouTubeVideo.objects.select_related("project").all()
-    if fmt:
-        videos_qs = videos_qs.filter(content_format=fmt)
-    if lang:
-        videos_qs = videos_qs.filter(project__language__iexact=lang)
+    scene = (
+        VideoScene.objects.select_related("storyboard")
+        .filter(pk=scene_id, storyboard__project=project)
+        .first()
+    )
+    if not scene:
+        return Response(
+            {"detail": "VideoScene not found for this project."},
+            status=status.HTTP_404_NOT_FOUND,
+        )
 
-    rows = []
-    for v in videos_qs:
-        snap = v.video_analytics_snapshots.first()
-        prof = getattr(v, "performance_profile", None)
-        rows.append(
+    if request.method == "GET":
+        exec_id = request.query_params.get("execution_id")
+        qs = AgentExecution.objects.filter(project=project, agent_name="ImageMotionRenderer").order_by("-created_at", "-id")
+        ex = qs.filter(pk=exec_id).first() if exec_id else qs.first()
+        if not ex:
+            return Response({"status": "NOT_STARTED", "scene_id": scene.pk})
+        return Response(
             {
-                "id": v.pk,
-                "youtube_video_id": v.youtube_video_id,
-                "youtube_url": v.youtube_url,
-                "title": v.title,
-                "language": v.project.language,
-                "content_format": v.content_format,
-                "classification_confidence": v.classification_confidence,
-                "published_at": v.published_at,
-                "latest_snapshot": VideoAnalyticsSnapshotSerializer(snap).data if snap else None,
-                "performance_profile": ContentPerformanceProfileSerializer(prof).data if prof else None,
+                "execution_id": ex.pk,
+                "status": ex.status,
+                "celery_task_id": ex.celery_task_id,
+                "output": ex.output_payload,
+                "error_message": ex.error_message,
+                "started_at": ex.started_at.isoformat() if ex.started_at else None,
+                "completed_at": ex.completed_at.isoformat() if ex.completed_at else None,
             }
         )
-    return Response({"videos": rows})
 
+    shots = list(scene.visual_shots.order_by("shot_number"))
+    if not shots:
+        return Response(
+            {"detail": f"VideoScene #{scene.pk} has no SceneVisualShot records to render."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
 
-@api_view(["GET"])
-def analytics_trends(request):
-    start_d, end_d = _parse_date_range(request)
-    qs = DailyAnalyticsRecord.objects.filter(
-        youtube_video__isnull=True, record_date__gte=start_d, record_date__lte=end_d
-    ).order_by("record_date")
-    series = [
-        {
-            "date": r.record_date.isoformat(),
-            "views": r.views,
-            "watch_time_minutes": r.watch_time_minutes,
-            "subscribers_gained": r.subscribers_gained,
-            "likes": r.likes,
-            "comments": r.comments,
-        }
-        for r in qs
-    ]
-    return Response({"trends": series})
+    data = request.data if isinstance(request.data, dict) else {}
+    replace_scene_file = bool(data.get("replace_scene_file", False))
+    execution = AgentExecution.objects.create(
+        project=project,
+        agent_name="ImageMotionRenderer",
+        stage=PipelineState.VIDEO_GENERATION,
+        status=ExecutionStatus.PENDING,
+        input_payload={"scene_id": scene.pk, "replace_scene_file": replace_scene_file},
+    )
+    task = render_scene_motion_task.delay(
+        project.pk,
+        scene.pk,
+        execution_id=execution.pk,
+        replace_scene_file=replace_scene_file,
+    )
+    execution.celery_task_id = str(getattr(task, "id", "") or "")
+    execution.save(update_fields=["celery_task_id", "updated_at"])
 
-
-@api_view(["GET"])
-def analytics_content_comparison(request):
-    profiles = ContentPerformanceProfile.objects.select_related("youtube_video", "youtube_video__project").all()
-    by_format = {}
-    by_language = {}
-    for p in profiles:
-        snap = p.youtube_video.video_analytics_snapshots.first()
-        views = snap.views if snap else None
-        by_format.setdefault(p.content_format, []).append(views)
-        by_language.setdefault(p.language or "Unknown", []).append(views)
-
-    def _summarize(group_map):
-        out = {}
-        for k, vals in group_map.items():
-            non_null = [v for v in vals if v is not None]
-            out[k] = {
-                "video_count": len(vals),
-                "total_views": sum(non_null) if non_null else None,
-                "avg_views": round(sum(non_null) / len(non_null), 1) if non_null else None,
-            }
-        return out
-
-    return Response({"by_format": _summarize(by_format), "by_language": _summarize(by_language)})
-
-
-@api_view(["GET"])
-def analytics_insights(request):
-    qs = AnalyticsInsight.objects.all()[:50]
-    return Response({"insights": AnalyticsInsightSerializer(qs, many=True).data})
-
-
-@api_view(["GET"])
-def analytics_recommendations(request):
-    feedback = SystemSetting.objects.filter(key="analytics_feedback_context").first()
-    insights = AnalyticsInsight.objects.all()[:20]
     return Response(
         {
-            "advisory_feedback": feedback.value if feedback else {},
-            "recommendations": AnalyticsInsightSerializer(insights, many=True).data,
-        }
+            "task_id": execution.celery_task_id,
+            "execution_id": execution.pk,
+            "status": execution.status,
+            "project_id": project.pk,
+            "scene_id": scene.pk,
+            "shot_count": len(shots),
+        },
+        status=status.HTTP_202_ACCEPTED,
     )
 
 
 @api_view(["GET"])
-def analytics_sync_status(request):
-    last_ok = AnalyticsSyncJob.objects.filter(status=ExecutionStatus.COMPLETED).first()
-    latest = AnalyticsSyncJob.objects.first()
-    return Response(
-        {
-            "integration": YouTubeAnalyticsProvider().check_health(),
-            "last_successful_sync_at": last_ok.completed_at if last_ok else None,
-            "latest_job": AnalyticsSyncJobSerializer(latest).data if latest else None,
-        }
-    )
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def storyboard_timeline_detail(request, project_id: int, storyboard_id: int):
+    """Return read-only timeline coverage, missing duration, gaps, and assembly readiness for a storyboard."""
+    from agents.timeline_planner import plan_storyboard_timeline
 
-
-@api_view(["GET"])
-def analytics_sync_history(request):
-    jobs = AnalyticsSyncJob.objects.all()[:25]
-    return Response({"history": AnalyticsSyncJobSerializer(jobs, many=True).data})
-
-
-@api_view(["POST"])
-def analytics_sync(request):
-    try:
-        start_d, end_d = _parse_date_range(request)
-    except ValueError as exc:
-        return Response({"detail": f"Invalid date format: {exc}"}, status=status.HTTP_400_BAD_REQUEST)
-    job = sync_analytics_data(provider=YouTubeAnalyticsProvider(), start_date=start_d, end_date=end_d)
-    code = status.HTTP_200_OK if job.status == ExecutionStatus.COMPLETED else status.HTTP_400_BAD_REQUEST
-    return Response(AnalyticsSyncJobSerializer(job).data, status=code)
-
-
-@api_view(["POST"])
-def analytics_generate_insights(request):
-    project = ProductionProject.objects.first()
+    project = ProductionProject.objects.filter(pk=project_id).first()
     if not project:
-        return Response({"detail": "No ProductionProject available."}, status=status.HTTP_400_BAD_REQUEST)
-    res = AnalyticsAgent().execute_with_tracking(
-        AgentContext(project=project, stage=PipelineState.ANALYTICS_MONITORING)
-    )
-    return Response({"success": res.success, "output": res.output_payload})
+        return Response({"detail": "Project not found."}, status=status.HTTP_404_NOT_FOUND)
+    storyboard = VideoStoryboard.objects.filter(pk=storyboard_id, project=project).first()
+    if not storyboard:
+        return Response({"detail": "VideoStoryboard not found for this project."}, status=status.HTTP_404_NOT_FOUND)
+    probe_files = str(request.query_params.get("probe_files", "true")).lower() not in ("0", "false", "no")
+    return Response(plan_storyboard_timeline(storyboard, probe_files=probe_files))
 
 
 @api_view(["POST"])
-def analytics_generate_recommendations(request):
-    return analytics_generate_insights(request._request)
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def schedule_scene_shots(request, project_id: int, scene_id: int):
+    """Distribute target_duration_seconds across a scene's SceneVisualShots accounting for xfade overlaps."""
+    from agents.timeline_planner import distribute_shot_durations
+
+    project = ProductionProject.objects.filter(pk=project_id).first()
+    if not project:
+        return Response({"detail": "Project not found."}, status=status.HTTP_404_NOT_FOUND)
+    scene = (
+        VideoScene.objects.select_related("storyboard")
+        .filter(pk=scene_id, storyboard__project=project)
+        .first()
+    )
+    if not scene:
+        return Response({"detail": "VideoScene not found for this project."}, status=status.HTTP_404_NOT_FOUND)
+
+    data = request.data if isinstance(request.data, dict) else {}
+    try:
+        target_dur = float(data.get("target_duration_seconds") or 0.0)
+    except (TypeError, ValueError):
+        return Response({"detail": "target_duration_seconds must be a positive number."}, status=status.HTTP_400_BAD_REQUEST)
+
+    existing_shots = list(scene.visual_shots.order_by("shot_number"))
+    shot_specs = data.get("shots")
+    if shot_specs is None:
+        if not existing_shots:
+            return Response(
+                {"detail": "Scene has no SceneVisualShot records and no shots payload was provided."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        shot_specs = [
+            {
+                "shot_number": s.shot_number,
+                "weight": 1.0,
+                "transition_type": s.transition_type,
+                "transition_duration": s.transition_duration,
+            }
+            for s in existing_shots
+        ]
+
+    try:
+        plan = distribute_shot_durations(target_dur, shot_specs)
+    except ValueError as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+    apply_updates = bool(data.get("apply", False))
+    if apply_updates and existing_shots:
+        by_num = {s.shot_number: s for s in existing_shots}
+        with transaction.atomic():
+            for item in plan["shots"]:
+                shot_obj = by_num.get(item["shot_number"])
+                if shot_obj:
+                    shot_obj.duration_seconds = item["duration_seconds"]
+                    shot_obj.transition_type = item["transition_type"]
+                    shot_obj.transition_duration = item["transition_duration"]
+                    shot_obj.save(
+                        update_fields=["duration_seconds", "transition_type", "transition_duration", "updated_at"]
+                    )
+
+    plan["applied"] = bool(apply_updates and existing_shots)
+    plan["scene_id"] = scene.pk
+    return Response(plan, status=status.HTTP_200_OK)
+
+
+@api_view(["GET", "POST"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def assemble_storyboard_video(request, project_id: int, storyboard_id: int):
+    """Validate storyboard timeline coverage and dispatch async final video assembly via Celery."""
+    from agents.timeline_planner import plan_storyboard_timeline
+    from .tasks import assemble_storyboard_video_task
+
+    project = ProductionProject.objects.filter(pk=project_id).first()
+    if not project:
+        return Response({"detail": "Project not found."}, status=status.HTTP_404_NOT_FOUND)
+    storyboard = VideoStoryboard.objects.filter(pk=storyboard_id, project=project).first()
+    if not storyboard:
+        return Response({"detail": "VideoStoryboard not found for this project."}, status=status.HTTP_404_NOT_FOUND)
+
+    if request.method == "GET":
+        exec_id = request.query_params.get("execution_id")
+        qs = AgentExecution.objects.filter(
+            project=project, agent_name="VideoAssemblyAgent", stage=PipelineState.VIDEO_ASSEMBLY
+        ).order_by("-created_at", "-id")
+        ex = qs.filter(pk=exec_id).first() if exec_id else qs.first()
+        if not ex:
+            return Response({"status": "NOT_STARTED", "storyboard_id": storyboard.pk})
+        return Response(
+            {
+                "execution_id": ex.pk,
+                "status": ex.status,
+                "celery_task_id": ex.celery_task_id,
+                "output": ex.output_payload,
+                "error_message": ex.error_message,
+                "started_at": ex.started_at.isoformat() if ex.started_at else None,
+                "completed_at": ex.completed_at.isoformat() if ex.completed_at else None,
+            }
+        )
+
+    data = request.data if isinstance(request.data, dict) else {}
+    preview_only = bool(data.get("preview_only", False))
+    normalize_audio = bool(data.get("normalize_audio", True))
+    aspect_ratio = str(data.get("aspect_ratio") or storyboard.aspect_ratio or "16:9").strip()
+    if aspect_ratio not in ("16:9", "9:16"):
+        return Response({"detail": "aspect_ratio must be '16:9' or '9:16'."}, status=status.HTTP_400_BAD_REQUEST)
+
+    timeline = plan_storyboard_timeline(storyboard, probe_files=True)
+    if not timeline["audio_approved"]:
+        return Response(
+            {"detail": "Approved MusicGeneration is required before storyboard assembly.", "timeline": timeline},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if timeline["scene_count"] == 0:
+        return Response(
+            {"detail": "Storyboard has no registered VideoScene records.", "timeline": timeline},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if timeline["missing_files"]:
+        return Response(
+            {"detail": f"Missing scene video files for scenes: {timeline['missing_files']}.", "timeline": timeline},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if timeline["invalid_durations"]:
+        return Response(
+            {"detail": f"Invalid or unreadable media duration for scenes: {timeline['invalid_durations']}.", "timeline": timeline},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if not preview_only and not timeline["assembly_ready"]:
+        return Response(
+            {
+                "detail": (
+                    f"Timeline is incomplete for final assembly (registered={timeline['registered_video_duration_seconds']}s, "
+                    f"target_audio={timeline['target_audio_duration_seconds']}s, missing={timeline['missing_duration_seconds']}s). "
+                    "Pass preview_only=true to render a partial preview."
+                ),
+                "timeline": timeline,
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    execution = AgentExecution.objects.create(
+        project=project,
+        agent_name="VideoAssemblyAgent",
+        stage=PipelineState.VIDEO_ASSEMBLY,
+        status=ExecutionStatus.PENDING,
+        input_payload={
+            "storyboard_id": storyboard.pk,
+            "aspect_ratio": aspect_ratio,
+            "normalize_audio": normalize_audio,
+            "preview_only": preview_only,
+        },
+    )
+    task = assemble_storyboard_video_task.delay(
+        project.pk,
+        storyboard.pk,
+        execution_id=execution.pk,
+        aspect_ratio=aspect_ratio,
+        normalize_audio=normalize_audio,
+        preview_only=preview_only,
+    )
+    execution.celery_task_id = str(getattr(task, "id", "") or "")
+    execution.save(update_fields=["celery_task_id", "updated_at"])
+
+    return Response(
+        {
+            "task_id": execution.celery_task_id,
+            "execution_id": execution.pk,
+            "status": execution.status,
+            "project_id": project.pk,
+            "storyboard_id": storyboard.pk,
+            "preview_only": preview_only,
+            "normalize_audio": normalize_audio,
+            "timeline": timeline,
+        },
+        status=status.HTTP_202_ACCEPTED,
+    )

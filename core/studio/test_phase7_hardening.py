@@ -1,4 +1,5 @@
 from unittest.mock import MagicMock
+from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.test import TestCase
 from rest_framework.test import APIClient
@@ -99,6 +100,8 @@ class VideoAssemblyGateHardeningTests(TestCase):
 class FailureClassificationConcurrencyAndAPISecurityTests(TestCase):
     def setUp(self):
         self.client = APIClient()
+        self.operator = get_user_model().objects.create_user(username="p7h_op", password="pw", is_staff=True)
+        self.client.force_authenticate(user=self.operator)
         self.project = ProductionProject.objects.create(title="Hardening Test", language="English")
 
     def test_terminal_failure_and_retry_exhaustion(self):

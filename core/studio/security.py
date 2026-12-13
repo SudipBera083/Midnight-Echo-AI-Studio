@@ -8,10 +8,12 @@ class SecretRedactingFilter(logging.Filter):
 
     SENSITIVE_PATTERNS: Iterable[tuple[re.Pattern[str], str]] = (
         (re.compile(r"(AIza[0-9A-Za-z\-_]{20,})"), "[REDACTED_GOOGLE_KEY]"),
+        (re.compile(r"(ya29\.[0-9A-Za-z\-_]{15,})"), "[REDACTED_OAUTH_ACCESS_TOKEN]"),
+        (re.compile(r"(1//[0-9A-Za-z\-_]{15,})"), "[REDACTED_OAUTH_REFRESH_TOKEN]"),
         (re.compile(r"(Bearer\s+[0-9A-Za-z\-._~+/]+=*)", re.IGNORECASE), "Bearer [REDACTED_TOKEN]"),
         (
             re.compile(
-                r"((?:api[_-]?key|token|secret|password|authorization)\s*[:=]\s*['\"]?)([^'\"\s,}]+)",
+                r"((?:api[_-]?key|token|secret|password|authorization|refresh_token|access_token|client_secret)\s*[:=]\s*['\"]?)([^'\"\s,}]+)",
                 re.IGNORECASE,
             ),
             r"\1[REDACTED]",

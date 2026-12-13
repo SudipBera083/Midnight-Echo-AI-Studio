@@ -439,6 +439,133 @@ export interface ProviderHealthHistoryRecord {
   created_at: string;
 }
 
+export type GeminiGenerationStatus =
+  | 'idle'
+  | 'pending'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'timed_out';
+
+export interface ExternalGenerationStatusSummary {
+  prompt_id: string;
+  prompt_type: string;
+  generation_status: GeminiGenerationStatus;
+  status_note: string;
+  status_updated_at: string | null;
+}
+
+export interface SceneVisualShotItem {
+  id: number;
+  shot_number: number;
+  duration_seconds: number;
+  motion_effect: string;
+  transition_type: string;
+  transition_duration: number;
+  width: number;
+  height: number;
+  file_size_bytes: number;
+  is_approved: boolean;
+  media_url: string;
+}
+
+export interface MotionRenderOutput {
+  output_file_path: string;
+  duration_seconds: number;
+  expected_duration_seconds: number;
+  resolution: string;
+  frame_rate: number;
+  codec: string;
+  audio_present: boolean;
+  shot_count: number;
+  validation?: {
+    passed: boolean;
+    duration_within_tolerance: boolean;
+  };
+}
+
+export interface AsyncExecutionStatusResponse<T = Record<string, unknown>> {
+  execution_id?: number;
+  status: string;
+  celery_task_id?: string;
+  output?: T;
+  error_message?: string;
+  started_at?: string | null;
+  completed_at?: string | null;
+}
+
+export interface StoryboardTimelineSceneItem {
+  id: number;
+  scene_number: number;
+  scene_title: string;
+  start_time_seconds: number;
+  end_time_seconds: number;
+  planned_duration_seconds: number;
+  actual_duration_seconds: number | null;
+  file_exists: boolean;
+  is_approved: boolean;
+  probe_error: string;
+  visual_shots?: SceneVisualShotItem[];
+}
+
+export interface StoryboardTimelineSummary {
+  project_id: number;
+  storyboard_id: number;
+  music_generation_id: number | null;
+  audio_approved: boolean;
+  target_audio_duration_seconds: number | null;
+  registered_video_duration_seconds: number;
+  missing_duration_seconds: number | null;
+  excess_duration_seconds: number | null;
+  expected_final_duration_seconds: number;
+  scene_count: number;
+  missing_files: number[];
+  invalid_durations: number[];
+  is_complete: boolean;
+  assembly_ready: boolean;
+  scenes: StoryboardTimelineSceneItem[];
+}
+
+export interface GeminiPromptRecord {
+  id: string;
+  prompt_type: string;
+  language: string;
+  prompt_text: string;
+  source: string;
+  created_at: string;
+  created_by: string;
+  copied_count: number;
+  last_copied_at: string | null;
+  generation_status?: GeminiGenerationStatus;
+  status_note?: string;
+  status_updated_at?: string | null;
+}
+
+export interface GeminiImportedAssetRecord {
+  id: string;
+  asset_type: string;
+  object_id: number | null;
+  source: string;
+  file_path: string;
+  prompt_id: string;
+  notes: string;
+  imported_by: string;
+  imported_at: string;
+  requires_approval: boolean;
+  validation_passed?: boolean;
+}
+
+export interface GeminiWorkspaceState {
+  project_id: number;
+  project_title: string;
+  integration_mode: string;
+  gemini_api_required: boolean;
+  prompt_types: { id: string; label: string; description: string }[];
+  valid_generation_statuses?: GeminiGenerationStatus[];
+  prompts: GeminiPromptRecord[];
+  imported_assets: GeminiImportedAssetRecord[];
+}
+
 export interface CommandCenterSummary {
   executive: {
     total_projects: number;
@@ -482,6 +609,21 @@ export interface CommandCenterSummary {
     last_checked_at: string | null;
     overall_status: string;
   };
+  provider_readiness?: {
+    zero_cost_first: boolean;
+    paid_execution_enabled_by_default: boolean;
+    category_selection: Record<string, { selected_provider: string | null; ready: boolean; execution_mode?: string; reason?: string }>;
+  };
+  ai_usage?: {
+    total_usage_today: number;
+    total_estimated_cost_usd: number;
+  };
+  youtube_readiness?: {
+    oauth_status: string;
+    connected: boolean;
+    upload_capable: boolean;
+    channel_title: string;
+  };
   pipeline_stages: string[];
 }
 
@@ -489,6 +631,7 @@ export interface CommandCenterProjectItem extends ProductionProject {
   progress_percent: number;
   publishing_status: string;
   last_activity_at: string;
+  external_generation_status?: ExternalGenerationStatusSummary | null;
   stage_details: Record<
     string,
     {

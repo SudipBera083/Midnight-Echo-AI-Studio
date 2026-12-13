@@ -2,6 +2,7 @@ import tempfile
 from pathlib import Path
 
 from django.db import connection
+from django.contrib.auth import get_user_model
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
 from rest_framework import status
@@ -31,6 +32,10 @@ from studio.models import (
 
 
 class CommandCenterAPITests(APITestCase):
+    def setUp(self):
+        self.operator = get_user_model().objects.create_user(username="p76_op", password="pw", is_staff=True)
+        self.client.force_authenticate(user=self.operator)
+
     def test_empty_database_returns_zero_counts_and_null_analytics(self):
         summary_res = self.client.get("/api/v1/command-center/summary/")
         self.assertEqual(summary_res.status_code, status.HTTP_200_OK)

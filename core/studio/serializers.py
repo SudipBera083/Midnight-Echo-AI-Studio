@@ -17,6 +17,7 @@ from .models import (
     PublishingJob,
     ResearchReport,
     SEOData,
+    SceneVisualShot,
     SongIdea,
     SystemSetting,
     Thumbnail,
@@ -33,7 +34,7 @@ class ProductionProjectSerializer(serializers.ModelSerializer):
     class Meta:
         model = ProductionProject
         fields = "__all__"
-        read_only_fields = ("production_id", "created_at", "updated_at")
+        read_only_fields = ("production_id", "owner", "created_at", "updated_at")
 
 
 class ResearchReportSerializer(serializers.ModelSerializer):
@@ -76,6 +77,13 @@ class VideoSceneSerializer(serializers.ModelSerializer):
     class Meta:
         model = VideoScene
         fields = "__all__"
+
+
+class SceneVisualShotSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = SceneVisualShot
+        fields = "__all__"
+
 
 
 class VideoStoryboardSerializer(serializers.ModelSerializer):

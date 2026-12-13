@@ -1,6 +1,9 @@
 from pathlib import Path
 import uuid
 from django.conf import settings
+from django.http import FileResponse, HttpResponse
+from rest_framework import status
+from rest_framework.response import Response
 
 
 MEDIA_SUBDIRECTORIES = (
@@ -9,6 +12,7 @@ MEDIA_SUBDIRECTORIES = (
     "audio",
     "storyboards",
     "video_scenes",
+    "scene_images",
     "final_videos",
     "thumbnails",
     "validation_reports",
@@ -56,3 +60,45 @@ def get_project_artifact_path(
         unique_tag = uuid.uuid4().hex[:8]
         candidate = project_dir / f"{stem}{version_tag}_{unique_tag}{suffix}"
     return candidate
+
+
+def serve_protected_media(
+    *,
+    category: str,
+    file_path: str,
+    content_type: str,
+    not_found_detail: str = "Media file not accessible.",
+):
+    """
+    Validate path safety inside MEDIA_ROOT/<category> and deliver media either via
+    Nginx X-Accel-Redirect (when USE_X_ACCEL_REDIRECT=True) or Django FileResponse.
+    """
+    if category not in MEDIA_SUBDIRECTORIES:
+        return Response({"detail": not_found_detail}, status=status.HTTP_404_NOT_FOUND)
+    if not file_path or not isinstance(file_path, str) or "\x00" in file_path:
+        return Response({"detail": not_found_detail}, status=status.HTTP_404_NOT_FOUND)
+
+    media_root = Path(settings.MEDIA_ROOT).resolve()
+    category_root = (media_root / category).resolve()
+    try:
+        target = Path(file_path).resolve()
+    except (OSError, ValueError):
+        return Response({"detail": not_found_detail}, status=status.HTTP_404_NOT_FOUND)
+
+    if not target.is_relative_to(category_root) or not target.exists() or not target.is_file():
+        return Response({"detail": not_found_detail}, status=status.HTTP_404_NOT_FOUND)
+
+    if getattr(settings, "USE_X_ACCEL_REDIRECT", False):
+        rel_path = target.relative_to(media_root).as_posix()
+        prefix = getattr(settings, "X_ACCEL_MEDIA_PREFIX", "/_internal_media/").rstrip("/")
+        response = HttpResponse(status=200, content_type=content_type)
+        response["X-Accel-Redirect"] = f"{prefix}/{rel_path}"
+        response["Content-Disposition"] = f'inline; filename="{target.name}"'
+        response["X-Content-Type-Options"] = "nosniff"
+        response["Cache-Control"] = "private, no-store"
+        return response
+
+    response = FileResponse(open(target, "rb"), content_type=content_type)
+    response["X-Content-Type-Options"] = "nosniff"
+    response["Cache-Control"] = "private, no-store"
+    return response

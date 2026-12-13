@@ -7,11 +7,16 @@ import type {
   AnalyticsVideoRow,
   AudioComparisonEntry,
   AudioValidation,
+  AsyncExecutionStatusResponse,
   CommandCenterActivityItem,
+  MotionRenderOutput,
   CommandCenterApprovals,
   CommandCenterAssets,
   CommandCenterProjectItem,
   CommandCenterSummary,
+  GeminiImportedAssetRecord,
+  GeminiPromptRecord,
+  GeminiWorkspaceState,
   LyricsValidation,
   LyricsVersion,
   MonitoringExecutionItem,
@@ -29,7 +34,9 @@ import type {
   PublishingPreview,
   ResearchReport,
   SEOData,
+  SceneVisualShotItem,
   SongIdea,
+  StoryboardTimelineSummary,
   SystemHealth,
   Thumbnail,
   VideoGeneration,
@@ -41,12 +48,13 @@ import type {
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '/api/v1').replace(/\/$/, '');
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const isFormData = typeof FormData !== 'undefined' && init?.body instanceof FormData;
   const response = await fetch(`${API_BASE}${path}`, {
+    ...init,
     headers: {
-      'Content-Type': 'application/json',
+      ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
       ...(init?.headers ?? {}),
     },
-    ...init,
   });
 
   if (!response.ok) {
@@ -416,4 +424,79 @@ export const studioApi = {
       `/monitoring/projects/${projectId}/resume/`,
       { method: 'POST' }
     ),
+  getGeminiWorkspace: (projectId: number) =>
+    request<GeminiWorkspaceState>(`/projects/${projectId}/gemini-workspace/`),
+  generateGeminiPrompt: (
+    projectId: number,
+    payload: { prompt_type: string; language?: string; extra_instructions?: string }
+  ) =>
+    request<GeminiPromptRecord>(`/projects/${projectId}/gemini-workspace/generate-prompt/`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  markGeminiPromptCopied: (projectId: number, promptId: string) =>
+    request<GeminiPromptRecord>(`/projects/${projectId}/gemini-workspace/mark-copied/`, {
+      method: 'POST',
+      body: JSON.stringify({ prompt_id: promptId }),
+    }),
+  updateGeminiPromptStatus: (
+    projectId: number,
+    payload: { prompt_id: string; generation_status: string; status_note?: string }
+  ) =>
+    request<GeminiPromptRecord>(`/projects/${projectId}/gemini-workspace/update-prompt-status/`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getStoryboardTimeline: (projectId: number, storyboardId: number) =>
+    request<StoryboardTimelineSummary>(
+      `/projects/${projectId}/storyboards/${storyboardId}/timeline/`
+    ),
+  assembleStoryboard: (
+    projectId: number,
+    storyboardId: number,
+    payload: { aspect_ratio?: string; normalize_audio?: boolean; preview_only?: boolean } = {}
+  ) =>
+    request<{ task_id: string; execution_id: number; status: string; timeline: StoryboardTimelineSummary }>(
+      `/projects/${projectId}/storyboards/${storyboardId}/assemble/`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+  getStoryboardAssemblyStatus: (projectId: number, storyboardId: number, executionId?: number) =>
+    request<AsyncExecutionStatusResponse>(
+      `/projects/${projectId}/storyboards/${storyboardId}/assemble/${executionId ? `?execution_id=${executionId}` : ''}`
+    ),
+  importSceneShot: (projectId: number, sceneId: number, formData: FormData) =>
+    request<SceneVisualShotItem & { project_id: number; storyboard_id: number }>(
+      `/projects/${projectId}/scenes/${sceneId}/import-shot/`,
+      {
+        method: 'POST',
+        body: formData,
+      }
+    ),
+  renderSceneMotion: (
+    projectId: number,
+    sceneId: number,
+    payload: { replace_scene_file?: boolean } = {}
+  ) =>
+    request<{ task_id: string; execution_id: number; status: string; shot_count: number }>(
+      `/projects/${projectId}/scenes/${sceneId}/render-motion/`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+  getSceneMotionStatus: (projectId: number, sceneId: number, executionId?: number) =>
+    request<AsyncExecutionStatusResponse<MotionRenderOutput>>(
+      `/projects/${projectId}/scenes/${sceneId}/render-motion/${executionId ? `?execution_id=${executionId}` : ''}`
+    ),
+  importGeminiAsset: (
+    projectId: number,
+    formData: FormData
+  ) =>
+    request<GeminiImportedAssetRecord>(`/projects/${projectId}/gemini-workspace/import-asset/`, {
+      method: 'POST',
+      body: formData,
+    }),
 };

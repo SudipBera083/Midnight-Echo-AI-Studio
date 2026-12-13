@@ -1,5 +1,6 @@
 from unittest.mock import MagicMock, patch
 from django.core.cache import cache
+from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
 import requests as req_lib
 from rest_framework.test import APIClient
@@ -155,6 +156,8 @@ class ProviderHealthCenterEngineTests(TestCase):
 class ProviderHealthAPIsAndCeleryTests(TestCase):
     def setUp(self):
         self.client = APIClient()
+        self.operator = get_user_model().objects.create_user(username="p75_op", password="pw", is_staff=True)
+        self.client.force_authenticate(user=self.operator)
 
     def test_health_center_rest_endpoints(self):
         # Unknown provider -> 404

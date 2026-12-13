@@ -16,6 +16,10 @@ env/
 *credentials*.json
 *.pem
 *.key
+*.crt
+certs/
+ssl/
+*.key
 
 # SQLite Databases
 *.sqlite3

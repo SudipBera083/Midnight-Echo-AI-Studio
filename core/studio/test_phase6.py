@@ -1,5 +1,6 @@
 from datetime import date, timedelta
 from unittest.mock import MagicMock, patch
+from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
 from django.utils import timezone
 from googleapiclient.errors import HttpError
@@ -50,7 +51,8 @@ class Phase6OAuthAndAnalyticsProviderTests(TestCase):
             "ai_providers.youtube_oauth.Flow.from_client_secrets_file"
         ) as mock_flow_cls:
             SystemSetting.objects.update_or_create(
-                key="youtube_oauth_pending_state", defaults={"value": {"state": "st_ok"}}
+                key="youtube_oauth_pending_state",
+                defaults={"value": {"state": "st_ok", "created_at": timezone.now().isoformat()}},
             )
             mock_flow = MagicMock()
             mock_flow.credentials = MagicMock(
@@ -220,6 +222,8 @@ class Phase6SyncClassificationScoringAndAgentTests(TestCase):
 class Phase6CeleryAndAPITests(TestCase):
     def setUp(self):
         self.client = APIClient()
+        self.operator = get_user_model().objects.create_user(username="p6_op", password="pw", is_staff=True)
+        self.client.force_authenticate(user=self.operator)
         self.project = ProductionProject.objects.create(title="Echoes", language="English")
 
     @override_settings(CELERY_TASK_ALWAYS_EAGER=True)

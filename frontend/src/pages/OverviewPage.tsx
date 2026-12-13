@@ -9,6 +9,7 @@ import type {
   CommandCenterAssets,
   CommandCenterProjectItem,
   CommandCenterSummary,
+  GeminiWorkspaceState,
 } from '../types/studio';
 
 export const OverviewPage: React.FC = () => {
@@ -33,6 +34,16 @@ export const OverviewPage: React.FC = () => {
   const [language, setLanguage] = useState('English');
   const [genre, setGenre] = useState('Ambient Lo-Fi');
   const [brief, setBrief] = useState('');
+
+  const [geminiProjectId, setGeminiProjectId] = useState<number | null>(null);
+  const [geminiWs, setGeminiWs] = useState<GeminiWorkspaceState | null>(null);
+  const [promptType, setPromptType] = useState('lyrics');
+  const [promptExtra, setPromptExtra] = useState('');
+  const [copiedPromptId, setCopiedPromptId] = useState<string | null>(null);
+  const [importType, setImportType] = useState('audio');
+  const [importText, setImportText] = useState('');
+  const [importFile, setImportFile] = useState<File | null>(null);
+  const [geminiBusy, setGeminiBusy] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -66,6 +77,79 @@ export const OverviewPage: React.FC = () => {
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    if (!geminiProjectId && projects.length > 0) {
+      setGeminiProjectId(projects[0].id);
+    }
+  }, [geminiProjectId, projects]);
+
+  const loadGeminiWorkspace = useCallback(async (pid: number) => {
+    try {
+      const ws = await studioApi.getGeminiWorkspace(pid);
+      setGeminiWs(ws);
+    } catch {
+      setGeminiWs(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (geminiProjectId) {
+      void loadGeminiWorkspace(geminiProjectId);
+    }
+  }, [geminiProjectId, loadGeminiWorkspace]);
+
+  const handleGeneratePrompt = async () => {
+    if (!geminiProjectId) return;
+    setGeminiBusy(true);
+    setError('');
+    try {
+      await studioApi.generateGeminiPrompt(geminiProjectId, {
+        prompt_type: promptType,
+        extra_instructions: promptExtra,
+      });
+      setPromptExtra('');
+      await loadGeminiWorkspace(geminiProjectId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to generate Gemini prompt');
+    } finally {
+      setGeminiBusy(false);
+    }
+  };
+
+  const handleCopyPrompt = async (promptId: string, promptText: string) => {
+    if (!geminiProjectId) return;
+    try {
+      await navigator.clipboard.writeText(promptText);
+      setCopiedPromptId(promptId);
+      await studioApi.markGeminiPromptCopied(geminiProjectId, promptId);
+      await loadGeminiWorkspace(geminiProjectId);
+    } catch {
+      setCopiedPromptId(promptId);
+    }
+  };
+
+  const handleImportGeminiAsset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!geminiProjectId) return;
+    setGeminiBusy(true);
+    setError('');
+    try {
+      const fd = new FormData();
+      fd.append('asset_type', importType);
+      if (importFile) fd.append('file', importFile);
+      if (importText.trim()) fd.append('text_content', importText.trim());
+      await studioApi.importGeminiAsset(geminiProjectId, fd);
+      setImportText('');
+      setImportFile(null);
+      await loadGeminiWorkspace(geminiProjectId);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to import Gemini asset');
+    } finally {
+      setGeminiBusy(false);
+    }
+  };
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -383,11 +467,18 @@ export const OverviewPage: React.FC = () => {
             </Link>
           </div>
           <div className="space-y-1 text-slate-300">
+            <p>OAuth Status: <span className="font-medium text-white">{summary?.youtube_readiness?.oauth_status ?? 'UNKNOWN'}</span></p>
+            <p>Upload Capable: {summary?.youtube_readiness?.upload_capable ? 'Yes' : 'No'}</p>
             <p>Draft Videos: {summary?.publishing.draft_videos ?? 0}</p>
             <p>Approved Videos: {summary?.publishing.approved_videos ?? 0}</p>
             <p>Scheduled: {summary?.publishing.scheduled_videos ?? 0}</p>
             <p>Published: {summary?.publishing.published_videos ?? 0}</p>
             <p className="text-rose-300">Failed Jobs: {summary?.publishing.failed_publishing_jobs ?? 0}</p>
+            {summary?.ai_usage && (
+              <p className="text-slate-400 pt-1 border-t border-slate-800">
+                AI Usage Today: {summary.ai_usage.total_usage_today} · Est. Cost: ${summary.ai_usage.total_estimated_cost_usd.toFixed(4)}
+              </p>
+            )}
           </div>
         </div>
 
@@ -429,6 +520,150 @@ export const OverviewPage: React.FC = () => {
           )}
         </div>
       </div>
+
+      {/* Gemini Creative Workspace (Google AI Pro Manual Workflow) */}
+      <section className="rounded-xl bg-[#131726] border border-slate-800 p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-semibold text-white">Gemini Creative Workspace (Google AI Pro)</h2>
+            <p className="text-xs text-slate-400">
+              Generate self-contained prompts for Gemini, copy &amp; run in Google AI Pro, then import generated assets for explicit operator approval.
+            </p>
+          </div>
+          <select
+            value={geminiProjectId ?? ''}
+            onChange={(e) => setGeminiProjectId(e.target.value ? Number(e.target.value) : null)}
+            className="rounded-lg bg-slate-900 border border-slate-700 px-3 py-1.5 text-xs text-white"
+          >
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.title} ({p.language})
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {geminiProjectId && (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+            <div className="space-y-3 rounded-lg bg-slate-900/60 border border-slate-800 p-4">
+              <div className="flex flex-wrap gap-2">
+                <select
+                  value={promptType}
+                  onChange={(e) => setPromptType(e.target.value)}
+                  className="rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-white"
+                >
+                  {(geminiWs?.prompt_types ?? []).map((pt) => (
+                    <option key={pt.id} value={pt.id}>
+                      {pt.label}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={geminiBusy}
+                  onClick={() => void handleGeneratePrompt()}
+                  className="rounded-lg bg-purple-600 hover:bg-purple-500 disabled:opacity-50 px-3 py-1.5 font-medium text-white"
+                >
+                  Generate Prompt
+                </button>
+              </div>
+              <input
+                value={promptExtra}
+                onChange={(e) => setPromptExtra(e.target.value)}
+                placeholder="Optional extra direction (mood, tempo, vocal style)..."
+                className="w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-1.5 text-white"
+              />
+              <div className="space-y-2 max-h-56 overflow-y-auto">
+                {(geminiWs?.prompts ?? []).map((pr) => {
+                  const genStatus = pr.generation_status ?? 'idle';
+                  const statusClass =
+                    genStatus === 'completed'
+                      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                      : genStatus === 'pending'
+                        ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                        : genStatus === 'failed' || genStatus === 'timed_out'
+                          ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                          : genStatus === 'cancelled'
+                            ? 'bg-slate-600/30 text-slate-300 border-slate-500/40'
+                            : 'bg-slate-800/80 text-slate-400 border-slate-700';
+                  return (
+                  <div key={pr.id} className="rounded-lg bg-slate-950 border border-slate-800 p-2.5 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="font-semibold text-purple-300 truncate">{pr.prompt_type} · {pr.language}</span>
+                        <span className={`rounded border px-1.5 py-0.5 text-[10px] font-medium uppercase ${statusClass}`}>
+                          {genStatus}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyPrompt(pr.id, pr.prompt_text)}
+                        className="rounded bg-slate-800 hover:bg-slate-700 px-2 py-0.5 text-white shrink-0"
+                      >
+                        {copiedPromptId === pr.id ? 'Copied' : `Copy (${pr.copied_count})`}
+                      </button>
+                    </div>
+                    {pr.status_note && (
+                      <p className="text-[10px] text-slate-400 italic">Note: {pr.status_note}</p>
+                    )}
+                    <pre className="whitespace-pre-wrap text-[11px] text-slate-300 font-sans max-h-24 overflow-y-auto">
+                      {pr.prompt_text}
+                    </pre>
+                  </div>
+                  );
+                })}
+                {(!geminiWs || geminiWs.prompts.length === 0) && (
+                  <p className="text-slate-500">No prompts generated for this project yet.</p>
+                )}
+              </div>
+            </div>
+
+            <form onSubmit={handleImportGeminiAsset} className="space-y-3 rounded-lg bg-slate-900/60 border border-slate-800 p-4">
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={importType}
+                  onChange={(e) => setImportType(e.target.value)}
+                  className="rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-white"
+                >
+                  <option value="audio">Audio (.wav/.mp3)</option>
+                  <option value="artwork">Artwork / Thumbnail (.png/.jpg)</option>
+                  <option value="video">Video (.mp4/.mov)</option>
+                  <option value="lyrics">Lyrics (Text)</option>
+                  <option value="song_concept">Song Concept (Text)</option>
+                  <option value="seo">YouTube SEO (Text/JSON)</option>
+                </select>
+                <button
+                  type="submit"
+                  disabled={geminiBusy}
+                  className="rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-3 py-1.5 font-medium text-white"
+                >
+                  Import Gemini Output
+                </button>
+              </div>
+              <input
+                type="file"
+                onChange={(e) => setImportFile(e.target.files?.[0] ?? null)}
+                className="block w-full text-[11px] text-slate-300"
+              />
+              <textarea
+                rows={3}
+                value={importText}
+                onChange={(e) => setImportText(e.target.value)}
+                placeholder="Or paste Gemini text output (lyrics, concept, SEO JSON)..."
+                className="w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-1.5 text-white"
+              />
+              <div className="space-y-1 max-h-32 overflow-y-auto">
+                {(geminiWs?.imported_assets ?? []).map((imp) => (
+                  <div key={imp.id} className="flex items-center justify-between text-[11px] text-slate-300 bg-slate-950 px-2.5 py-1 rounded border border-slate-800">
+                    <span>{imp.asset_type} #{imp.object_id ?? '—'} · <span className="text-amber-300">{imp.source}</span></span>
+                    <span className="text-slate-500">Approval Required</span>
+                  </div>
+                ))}
+              </div>
+            </form>
+          </div>
+        )}
+      </section>
 
       {/* Recent Production Activity */}
       <section className="space-y-3">

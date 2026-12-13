@@ -1,4 +1,5 @@
 import uuid
+from django.conf import settings
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.db.models import Q
@@ -62,6 +63,13 @@ class TimestampedModel(models.Model):
 
 class ProductionProject(TimestampedModel):
     production_id = models.UUIDField(default=uuid.uuid4, unique=True, editable=False, db_index=True)
+    owner = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="production_projects",
+    )
     title = models.CharField(max_length=255)
     language = models.CharField(max_length=50, default="English")
     target_genre = models.CharField(max_length=100, blank=True, default="")
@@ -326,6 +334,70 @@ class VideoScene(TimestampedModel):
                 name="scene_end_after_start",
             ),
         ]
+
+
+class MotionEffect(models.TextChoices):
+    ZOOM_IN = "zoom_in", "Zoom In"
+    ZOOM_OUT = "zoom_out", "Zoom Out"
+    PAN_LEFT = "pan_left", "Pan Left"
+    PAN_RIGHT = "pan_right", "Pan Right"
+    STATIC_BREATHE = "static_breathe", "Static Breathe"
+
+
+class ShotTransitionType(models.TextChoices):
+    FADE = "fade", "Fade"
+    DISSOLVE = "dissolve", "Dissolve"
+    CUT = "cut", "Cut"
+
+
+class SceneVisualShot(TimestampedModel):
+    video_scene = models.ForeignKey(VideoScene, on_delete=models.CASCADE, related_name="visual_shots")
+    shot_number = models.PositiveIntegerField()
+    image_path = models.CharField(max_length=500)
+    prompt_text = models.TextField(blank=True, default="")
+    duration_seconds = models.FloatField(default=5.0)
+    motion_effect = models.CharField(
+        max_length=32, choices=MotionEffect.choices, default=MotionEffect.ZOOM_IN
+    )
+    transition_type = models.CharField(
+        max_length=32, choices=ShotTransitionType.choices, default=ShotTransitionType.FADE
+    )
+    transition_duration = models.FloatField(default=0.5)
+    source = models.CharField(max_length=64, default="gemini_manual_import")
+    width = models.PositiveIntegerField(default=0)
+    height = models.PositiveIntegerField(default=0)
+    file_size_bytes = models.PositiveIntegerField(default=0)
+    mime_type = models.CharField(max_length=64, blank=True, default="")
+    is_approved = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ["shot_number"]
+        indexes = [
+            models.Index(fields=["video_scene", "shot_number"]),
+            models.Index(fields=["video_scene", "is_approved"]),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["video_scene", "shot_number"],
+                name="unique_shot_number_per_scene",
+            ),
+            models.CheckConstraint(
+                condition=Q(shot_number__gte=1),
+                name="scene_shot_number_positive",
+            ),
+            models.CheckConstraint(
+                condition=Q(duration_seconds__gt=0.0),
+                name="scene_shot_duration_positive",
+            ),
+            models.CheckConstraint(
+                condition=Q(transition_duration__gte=0.0),
+                name="scene_shot_transition_non_negative",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"Scene #{self.video_scene_id} Shot #{self.shot_number} ({self.motion_effect})"
+
 
 
 class VideoGeneration(TimestampedModel):

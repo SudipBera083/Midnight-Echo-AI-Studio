@@ -28,6 +28,7 @@ from .models import (
 )
 from .security import redact_sensitive_text
 from .state_machine import (
+    ORDERED_PIPELINE_STAGES,
     InvalidTransitionError,
     PrerequisiteGateError,
     check_prerequisite_gate,
@@ -137,6 +138,128 @@ class ProductionOrchestrator:
     def _get_agent(self, key: str, default_factory):
         return self.agent_overrides.get(key) or default_factory()
 
+    def _record_stage_tracking(
+        self,
+        project: ProductionProject,
+        stage: str,
+        *,
+        status: str,
+        started_at: datetime,
+        completed_at: datetime | None = None,
+        progress: int = 0,
+        error: str = "",
+        failure_category: str = "",
+        retryable: bool = False,
+        output_references: dict[str, Any] | None = None,
+    ) -> None:
+        """Persist per-stage status, timestamps, progress, attempts, errors, and audit history."""
+        meta = dict(project.metadata or {})
+        stages = dict(meta.get("pipeline_stages") or {})
+        prev = dict(stages.get(stage) or {})
+        attempt_count = int(prev.get("attempt_count", 0))
+        if status in (ExecutionStatus.RUNNING, ExecutionStatus.COMPLETED, ExecutionStatus.FAILED):
+            attempt_count += 1
+        audit = list(prev.get("audit_history") or [])
+        audit.append(
+            {
+                "event": status,
+                "attempt": attempt_count,
+                "timestamp": (completed_at or timezone.now()).isoformat(),
+                "error": redact_sensitive_text(error)[:500] if error else "",
+                "failure_category": failure_category,
+            }
+        )
+        stages[stage] = {
+            "status": status,
+            "started_at": started_at.isoformat(),
+            "completed_at": completed_at.isoformat() if completed_at else None,
+            "progress": progress,
+            "attempt_count": attempt_count,
+            "error_details": redact_sensitive_text(error) if error else "",
+            "failure_category": failure_category,
+            "retryable": retryable,
+            "output_references": output_references or prev.get("output_references", {}),
+            "audit_history": audit[-20:],
+        }
+        meta["pipeline_stages"] = stages
+        project.metadata = meta
+        project.save(update_fields=["metadata", "updated_at"])
+
+    def get_pipeline_status(self, project: ProductionProject) -> dict[str, Any]:
+        """Return unified per-stage status, progress, attempts, errors, and audit history."""
+        meta_stages = (project.metadata or {}).get("pipeline_stages") or {}
+        exec_by_stage: dict[str, list[AgentExecution]] = {}
+        for ex in project.agent_executions.order_by("-created_at")[:100]:
+            exec_by_stage.setdefault(ex.stage, []).append(ex)
+
+        stages_out: list[dict[str, Any]] = []
+        completed_count = 0
+        for idx, stage_name in enumerate(ORDERED_PIPELINE_STAGES):
+            tracked = dict(meta_stages.get(stage_name) or {})
+            execs = exec_by_stage.get(stage_name, [])
+            latest = execs[0] if execs else None
+            if tracked:
+                st = tracked.get("status", ExecutionStatus.PENDING)
+                if st == ExecutionStatus.COMPLETED:
+                    completed_count += 1
+                stages_out.append({"stage": stage_name, "order": idx + 1, **tracked})
+            elif latest:
+                st = latest.status
+                if st == ExecutionStatus.COMPLETED:
+                    completed_count += 1
+                cat = classify_failure(latest.error_message) if st == ExecutionStatus.FAILED else ""
+                stages_out.append(
+                    {
+                        "stage": stage_name,
+                        "order": idx + 1,
+                        "status": st,
+                        "started_at": latest.started_at.isoformat() if latest.started_at else None,
+                        "completed_at": latest.completed_at.isoformat() if latest.completed_at else None,
+                        "progress": 100 if st == ExecutionStatus.COMPLETED else 0,
+                        "attempt_count": len(execs),
+                        "error_details": redact_sensitive_text(latest.error_message),
+                        "failure_category": cat,
+                        "retryable": cat == FailureCategory.RETRYABLE,
+                        "output_references": latest.output_payload or {},
+                        "audit_history": [
+                            {
+                                "event": e.status,
+                                "attempt": i + 1,
+                                "timestamp": (e.completed_at or e.created_at).isoformat(),
+                                "error": redact_sensitive_text(e.error_message)[:500],
+                            }
+                            for i, e in enumerate(reversed(execs[-10:]))
+                        ],
+                    }
+                )
+            else:
+                stages_out.append(
+                    {
+                        "stage": stage_name,
+                        "order": idx + 1,
+                        "status": ExecutionStatus.PENDING,
+                        "started_at": None,
+                        "completed_at": None,
+                        "progress": 0,
+                        "attempt_count": 0,
+                        "error_details": "",
+                        "failure_category": "",
+                        "retryable": False,
+                        "output_references": {},
+                        "audit_history": [],
+                    }
+                )
+
+        overall_progress = int(round((completed_count / len(ORDERED_PIPELINE_STAGES)) * 100))
+        return {
+            "project_id": project.pk,
+            "production_id": str(project.production_id),
+            "current_state": project.current_state,
+            "previous_state": project.previous_state,
+            "overall_progress_percent": overall_progress,
+            "stages": stages_out,
+        }
+
     def _existing_completed_artifact(self, project: ProductionProject, stage: str) -> dict[str, Any] | None:
         """Return existing completed/approved artifact for idempotent stage skipping."""
         if stage == PipelineState.IDEA_RESEARCH:
@@ -148,8 +271,10 @@ class ProductionOrchestrator:
             if ideas.exists():
                 return {"count": ideas.count(), "reused": True}
         elif stage == PipelineState.LYRICS_GENERATION:
+            from agents.phase3 import is_placeholder_lyrics
+
             lv = project.lyrics_versions.filter(is_approved=True).first()
-            if lv:
+            if lv and not is_placeholder_lyrics(lv):
                 return {"lyrics_version_id": lv.pk, "reused": True}
         elif stage == PipelineState.MUSIC_GENERATION:
             mg = project.music_generations.filter(is_approved=True, status=ExecutionStatus.COMPLETED).first()
@@ -305,6 +430,18 @@ class ProductionOrchestrator:
                 user_req = category == FailureCategory.USER_ACTION_REQUIRED
                 next_ctrl = PipelineState.WAITING_FOR_USER if user_req else PipelineState.FAILED
                 transition_project(project, next_ctrl, error_message=err_msg)
+                self._record_stage_tracking(
+                    project,
+                    target_stage,
+                    status=next_ctrl,
+                    started_at=started_at,
+                    completed_at=timezone.now(),
+                    progress=0,
+                    error=err_msg,
+                    failure_category=category,
+                    retryable=retryable,
+                    output_references=agent_res.output_payload,
+                )
                 return StageResult(
                     status=next_ctrl,
                     production_project_id=project.pk,
@@ -319,6 +456,16 @@ class ProductionOrchestrator:
                     user_action_required=user_req,
                 )
 
+            completed_at = timezone.now()
+            self._record_stage_tracking(
+                project,
+                target_stage,
+                status=ExecutionStatus.COMPLETED,
+                started_at=started_at,
+                completed_at=completed_at,
+                progress=100,
+                output_references=agent_res.output_payload,
+            )
             return StageResult(
                 status=ExecutionStatus.COMPLETED,
                 production_project_id=project.pk,
@@ -327,7 +474,7 @@ class ProductionOrchestrator:
                 output_artifact=agent_res.output_payload,
                 error="",
                 started_at=started_at,
-                completed_at=timezone.now(),
+                completed_at=completed_at,
             )
         except Exception as exc:
             safe_err = redact_sensitive_text(str(exc))
@@ -433,6 +580,44 @@ class ProductionOrchestrator:
                     res.error = str(exc)
                     res.user_action_required = True
         return res
+
+    def run_until_gate(
+        self,
+        project: ProductionProject,
+        payload: dict[str, Any] | None = None,
+        max_stages: int = 18,
+    ) -> dict[str, Any]:
+        """
+        Execute automated pipeline stages in order until a human approval gate,
+        failure, pause, cancellation, or completion is reached.
+        Never auto-approves lyrics, generated media, or YouTube publishing.
+        """
+        executed: list[dict[str, Any]] = []
+        last_result: StageResult | None = None
+        for _ in range(max_stages):
+            project.refresh_from_db()
+            if project.current_state in (
+                PipelineState.PAUSED,
+                PipelineState.CANCELLED,
+                PipelineState.FAILED,
+                PipelineState.WAITING_FOR_USER,
+                PipelineState.PUBLISHED,
+                PipelineState.ANALYTICS_MONITORING,
+            ):
+                break
+            res = self.advance_pipeline(project, payload=payload)
+            last_result = res
+            executed.append(res.to_dict())
+            if res.status != ExecutionStatus.COMPLETED:
+                break
+        project.refresh_from_db()
+        return {
+            "project_id": project.pk,
+            "current_state": project.current_state,
+            "stages_executed": len(executed),
+            "results": executed,
+            "stopped_reason": last_result.error if last_result and last_result.error else project.current_state,
+        }
 
     def pause(self, project: ProductionProject) -> ProductionProject:
         return transition_project(project, PipelineState.PAUSED)

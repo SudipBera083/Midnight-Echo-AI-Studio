@@ -170,15 +170,23 @@ STATICFILES_DIRS = [
 
 # HTTPS, Proxy & Cookie Security
 USE_HTTPS = os.getenv('DJANGO_USE_HTTPS', 'False' if DEBUG else 'True').lower() in ('1', 'true', 'yes')
-SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https') if USE_HTTPS else None
+USE_X_FORWARDED_HOST = os.getenv(
+    'DJANGO_USE_X_FORWARDED_HOST',
+    'True' if USE_HTTPS else 'False',
+).lower() in ('1', 'true', 'yes')
 SECURE_SSL_REDIRECT = os.getenv(
     'DJANGO_SECURE_SSL_REDIRECT',
     'True' if (not DEBUG and USE_HTTPS) else 'False',
 ).lower() in ('1', 'true', 'yes')
+SECURE_REDIRECT_EXEMPT = [r'^api/v1/healthz/$']
 SESSION_COOKIE_SECURE = not DEBUG and USE_HTTPS
 CSRF_COOKIE_SECURE = not DEBUG and USE_HTTPS
 SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SAMESITE = os.getenv('DJANGO_SESSION_COOKIE_SAMESITE', 'Lax')
+CSRF_COOKIE_SAMESITE = os.getenv('DJANGO_CSRF_COOKIE_SAMESITE', 'Lax')
 SECURE_CONTENT_TYPE_NOSNIFF = True
+SECURE_REFERRER_POLICY = os.getenv('DJANGO_SECURE_REFERRER_POLICY', 'strict-origin-when-cross-origin')
 X_FRAME_OPTIONS = 'DENY'
 SECURE_HSTS_SECONDS = int(
     os.getenv('DJANGO_SECURE_HSTS_SECONDS', '31536000' if (not DEBUG and USE_HTTPS) else '0')
@@ -189,6 +197,8 @@ SECURE_HSTS_PRELOAD = not DEBUG and USE_HTTPS
 
 MEDIA_URL = '/media/'
 MEDIA_ROOT = Path(os.getenv('MEDIA_ROOT', str(WORKSPACE_DIR / 'media')))
+USE_X_ACCEL_REDIRECT = os.getenv('USE_X_ACCEL_REDIRECT', 'False').lower() in ('1', 'true', 'yes')
+X_ACCEL_MEDIA_PREFIX = os.getenv('X_ACCEL_MEDIA_PREFIX', '/_internal_media/')
 
 CORS_ALLOWED_ORIGINS = [
     origin.strip()
@@ -210,11 +220,23 @@ CSRF_TRUSTED_ORIGINS = [
 ]
 
 REST_FRAMEWORK = {
+    'DEFAULT_AUTHENTICATION_CLASSES': [
+        'rest_framework.authentication.BasicAuthentication',
+        'rest_framework.authentication.SessionAuthentication',
+    ],
     'DEFAULT_PERMISSION_CLASSES': [
-        'rest_framework.permissions.AllowAny',
+        'rest_framework.permissions.IsAuthenticated',
     ],
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
     'PAGE_SIZE': 50,
+    'DEFAULT_THROTTLE_CLASSES': [
+        'rest_framework.throttling.AnonRateThrottle',
+        'rest_framework.throttling.UserRateThrottle',
+    ],
+    'DEFAULT_THROTTLE_RATES': {
+        'anon': os.getenv('DRF_THROTTLE_ANON', '120/min'),
+        'user': os.getenv('DRF_THROTTLE_USER', '1000/min'),
+    },
 }
 
 # Celery & Redis

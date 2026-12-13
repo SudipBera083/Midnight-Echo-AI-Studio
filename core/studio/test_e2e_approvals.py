@@ -29,6 +29,7 @@ class HumanApprovalWorkflowE2ETests(APITestCase):
             title="Approval Gate Track",
             language="English",
             target_genre="Lo-Fi",
+            owner=self.non_staff,
         )
         self.idea = SongIdea.objects.create(
             project=self.project,
@@ -60,6 +61,7 @@ class HumanApprovalWorkflowE2ETests(APITestCase):
         ok, _ = check_prerequisite_gate(self.project, PipelineState.MUSIC_GENERATION)
         self.assertFalse(ok)
 
+        self.client.force_authenticate(user=self.staff)
         res = self.client.post(f"/api/v1/lyrics-versions/{lv.pk}/approve/")
         self.assertEqual(res.status_code, status.HTTP_200_OK)
         lv.refresh_from_db()

@@ -245,6 +245,265 @@ def generate_next_content_recommendations_task(self, project_id: int | None = No
 
 @shared_task(
     bind=True,
+    name="studio.run_project_pipeline",
+    autoretry_for=(ConnectionError, TimeoutError),
+    retry_backoff=True,
+    retry_backoff_max=300,
+    retry_jitter=True,
+    max_retries=3,
+)
+def run_project_pipeline_task(
+    self,
+    project_id: int,
+    payload: dict | None = None,
+    max_stages: int = 18,
+) -> dict:
+    """Execute automated pipeline stages until a human approval gate, failure, or completion."""
+    from .orchestrator import ProductionOrchestrator
+
+    lock_key = f"midnight_echo:lock:pipeline:project:{project_id}"
+    if not cache.add(lock_key, self.request.id or "local", timeout=900):
+        return {
+            "status": "skipped",
+            "project_id": project_id,
+            "reason": f"Pipeline is already locked/running for project {project_id}.",
+        }
+    try:
+        project = ProductionProject.objects.get(pk=project_id)
+        return ProductionOrchestrator().run_until_gate(
+            project, payload=payload, max_stages=max_stages
+        )
+    finally:
+        cache.delete(lock_key)
+
+
+def recover_interrupted_executions(project: ProductionProject | None = None) -> dict:
+    """
+    Mark orphaned RUNNING AgentExecution rows (e.g. after a worker restart) as FAILED
+    with a retryable message so the project can safely resume from its last completed stage.
+    Never auto-approves or auto-publishes.
+    """
+    from .models import AgentExecution
+
+    qs = AgentExecution.objects.filter(status=ExecutionStatus.RUNNING)
+    if project is not None:
+        qs = qs.filter(project=project)
+
+    recovered: list[int] = []
+    now = timezone.now()
+    for ex in qs.select_related("project"):
+        ex.status = ExecutionStatus.FAILED
+        ex.error_message = "Execution interrupted by worker restart; safe to retry."
+        ex.completed_at = now
+        ex.save(update_fields=["status", "error_message", "completed_at", "updated_at"])
+        if ex.project and ex.project.current_state not in (
+            PipelineState.FAILED,
+            PipelineState.CANCELLED,
+            PipelineState.PAUSED,
+        ):
+            transition_project(
+                ex.project,
+                PipelineState.FAILED,
+                error_message="Execution interrupted by worker restart; safe to retry.",
+            )
+        recovered.append(ex.pk)
+    return {"recovered_execution_ids": recovered, "count": len(recovered)}
+
+
+@shared_task(
+    bind=True,
+    name="studio.render_scene_motion",
+    soft_time_limit=600,
+    time_limit=660,
+)
+def render_scene_motion_task(
+    self,
+    project_id: int,
+    scene_id: int,
+    execution_id: int | None = None,
+    replace_scene_file: bool = False,
+) -> dict:
+    """Render SceneVisualShot stills for a VideoScene into a 1920x1080 H.264 MP4 clip."""
+    from agents.motion_renderer import ImageMotionRenderer
+    from .models import AgentExecution, VideoScene
+
+    lock_key = f"midnight_echo:lock:scene:{scene_id}:render_motion"
+    if not cache.add(lock_key, self.request.id or "local", timeout=700):
+        return {
+            "status": "skipped",
+            "project_id": project_id,
+            "scene_id": scene_id,
+            "reason": f"Motion rendering is already running for scene {scene_id}.",
+        }
+
+    execution = AgentExecution.objects.filter(pk=execution_id).first() if execution_id else None
+    try:
+        project = ProductionProject.objects.get(pk=project_id)
+        scene = VideoScene.objects.select_related("storyboard").get(
+            pk=scene_id, storyboard__project=project
+        )
+        if execution is None:
+            execution = AgentExecution.objects.create(
+                project=project,
+                agent_name="ImageMotionRenderer",
+                stage=PipelineState.VIDEO_GENERATION,
+                status=ExecutionStatus.RUNNING,
+                input_payload={"scene_id": scene_id, "replace_scene_file": replace_scene_file},
+                celery_task_id=self.request.id or "",
+                started_at=timezone.now(),
+            )
+        else:
+            execution.status = ExecutionStatus.RUNNING
+            execution.celery_task_id = self.request.id or execution.celery_task_id
+            execution.started_at = execution.started_at or timezone.now()
+            execution.save(update_fields=["status", "celery_task_id", "started_at", "updated_at"])
+
+        result = ImageMotionRenderer().render_scene_shots(
+            project,
+            scene,
+            replace_scene_file=replace_scene_file,
+        )
+        execution.status = ExecutionStatus.COMPLETED
+        execution.output_payload = result
+        execution.completed_at = timezone.now()
+        execution.save(update_fields=["status", "output_payload", "completed_at", "updated_at"])
+        return {
+            "status": ExecutionStatus.COMPLETED,
+            "execution_id": execution.pk,
+            "project_id": project_id,
+            "scene_id": scene_id,
+            **result,
+        }
+    except Exception as exc:
+        err = redact_sensitive_text(str(exc))
+        if execution is not None:
+            execution.status = ExecutionStatus.FAILED
+            execution.error_message = err
+            execution.completed_at = timezone.now()
+            execution.save(update_fields=["status", "error_message", "completed_at", "updated_at"])
+        return {
+            "status": ExecutionStatus.FAILED,
+            "execution_id": execution.pk if execution else None,
+            "project_id": project_id,
+            "scene_id": scene_id,
+            "error_message": err,
+        }
+    finally:
+        cache.delete(lock_key)
+
+
+@shared_task(
+    bind=True,
+    name="studio.assemble_storyboard_video",
+    soft_time_limit=900,
+    time_limit=960,
+)
+def assemble_storyboard_video_task(
+    self,
+    project_id: int,
+    storyboard_id: int,
+    execution_id: int | None = None,
+    aspect_ratio: str = "16:9",
+    normalize_audio: bool = True,
+    preview_only: bool = False,
+) -> dict:
+    """Assemble ordered storyboard VideoScenes with approved MusicGeneration via VideoAssemblyAgent."""
+    from .models import AgentExecution, VideoStoryboard
+
+    lock_key = f"midnight_echo:lock:storyboard:{storyboard_id}:assemble"
+    if not cache.add(lock_key, self.request.id or "local", timeout=1000):
+        return {
+            "status": "skipped",
+            "project_id": project_id,
+            "storyboard_id": storyboard_id,
+            "reason": f"Assembly is already running for storyboard {storyboard_id}.",
+        }
+
+    execution = AgentExecution.objects.filter(pk=execution_id).first() if execution_id else None
+    try:
+        project = ProductionProject.objects.get(pk=project_id)
+        storyboard = VideoStoryboard.objects.get(pk=storyboard_id, project=project)
+        if execution is None:
+            execution = AgentExecution.objects.create(
+                project=project,
+                agent_name="VideoAssemblyAgent",
+                stage=PipelineState.VIDEO_ASSEMBLY,
+                status=ExecutionStatus.RUNNING,
+                input_payload={
+                    "storyboard_id": storyboard.pk,
+                    "aspect_ratio": aspect_ratio,
+                    "normalize_audio": normalize_audio,
+                    "preview_only": preview_only,
+                },
+                celery_task_id=self.request.id or "",
+                started_at=timezone.now(),
+            )
+        else:
+            execution.status = ExecutionStatus.RUNNING
+            execution.celery_task_id = self.request.id or execution.celery_task_id
+            execution.started_at = execution.started_at or timezone.now()
+            execution.save(update_fields=["status", "celery_task_id", "started_at", "updated_at"])
+
+        ctx = AgentContext(
+            project=project,
+            stage=PipelineState.VIDEO_ASSEMBLY,
+            input_payload={
+                "storyboard_id": storyboard.pk,
+                "aspect_ratio": aspect_ratio,
+                "normalize_audio": normalize_audio,
+                "enforce_timeline_completeness": not preview_only,
+                "preview_only": preview_only,
+                "run_validation": True,
+                "use_shortest": preview_only,
+            },
+            celery_task_id=self.request.id or "",
+        )
+        result = VideoAssemblyAgent().run(ctx)
+        if not result.success:
+            execution.status = ExecutionStatus.FAILED
+            execution.output_payload = result.output_payload
+            execution.error_message = redact_sensitive_text(result.error_message)
+            execution.completed_at = timezone.now()
+            execution.save(update_fields=["status", "output_payload", "error_message", "completed_at", "updated_at"])
+            return {
+                "status": ExecutionStatus.FAILED,
+                "execution_id": execution.pk,
+                "project_id": project_id,
+                "storyboard_id": storyboard_id,
+                "error_message": execution.error_message,
+            }
+
+        execution.status = ExecutionStatus.COMPLETED
+        execution.output_payload = result.output_payload
+        execution.completed_at = timezone.now()
+        execution.save(update_fields=["status", "output_payload", "completed_at", "updated_at"])
+        return {
+            "status": ExecutionStatus.COMPLETED,
+            "execution_id": execution.pk,
+            "project_id": project_id,
+            "storyboard_id": storyboard_id,
+            **result.output_payload,
+        }
+    except Exception as exc:
+        err = redact_sensitive_text(str(exc))
+        if execution is not None:
+            execution.status = ExecutionStatus.FAILED
+            execution.error_message = err
+            execution.completed_at = timezone.now()
+            execution.save(update_fields=["status", "error_message", "completed_at", "updated_at"])
+        return {
+            "status": ExecutionStatus.FAILED,
+            "execution_id": execution.pk if execution else None,
+            "project_id": project_id,
+            "storyboard_id": storyboard_id,
+            "error_message": err,
+        }
+    finally:
+        cache.delete(lock_key)
+
+
+@shared_task(
+    bind=True,
     name="studio.orchestrate_project_stage",
     autoretry_for=(ConnectionError, TimeoutError),
     retry_backoff=True,

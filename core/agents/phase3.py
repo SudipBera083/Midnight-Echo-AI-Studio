@@ -57,12 +57,29 @@ MUSIC_DIRECTION_KEYS = (
 )
 
 
+def is_placeholder_lyrics(lv: LyricsVersion | None) -> bool:
+    """Return True if a LyricsVersion is an auto-created placeholder rather than genuine lyrics."""
+    if lv is None:
+        return False
+    sections = lv.structured_sections if isinstance(lv.structured_sections, dict) else {}
+    if sections.get("is_placeholder"):
+        return True
+    if lv.model_used == "placeholder_pending_lyrics":
+        return True
+    content_clean = (lv.content or "").strip()
+    return content_clean in (
+        "",
+        "Instrumental / Gemini manual audio import",
+        "Instrumental / Pending Lyrics (Placeholder - not valid for lyrics approval)",
+    )
+
+
 def verify_lyrics_prerequisite(
     project: ProductionProject,
     lyrics_version: LyricsVersion | None = None,
 ) -> tuple[LyricsVersion | None, str]:
     """
-    Verify that music generation has an approved LyricsVersion belonging to `project`
+    Verify that music generation has an approved, non-placeholder LyricsVersion belonging to `project`
     whose latest passing LyricsValidation scored >= 85.
     """
     lv = lyrics_version or project.lyrics_versions.filter(is_approved=True).first()
@@ -70,6 +87,8 @@ def verify_lyrics_prerequisite(
         return None, "An approved LyricsVersion is required before music generation."
     if lv.project_id != project.pk:
         return None, "Selected LyricsVersion does not belong to this project."
+    if is_placeholder_lyrics(lv):
+        return None, "Placeholder lyrics cannot be treated as valid approved lyrics."
     if not lv.is_approved:
         return None, "Selected LyricsVersion must be approved before music generation."
 
@@ -370,6 +389,28 @@ class MusicProductionAgent(BaseAgent):
                 error_message=safe_err,
                 logs=f"MusicGeneration v{generation.version_number} failed: {safe_err}",
             )
+
+
+def build_ffmpeg_audio_normalize_cmd(
+    ffmpeg_bin: str,
+    input_path: str,
+    output_path: str,
+    target_i: float = -14.0,
+    target_tp: float = -1.5,
+    target_lra: float = 11.0,
+) -> list[str]:
+    """Construct FFmpeg command for EBU R128 loudness normalization."""
+    return [
+        ffmpeg_bin,
+        "-y",
+        "-i",
+        input_path,
+        "-af",
+        f"loudnorm=I={target_i}:TP={target_tp}:LRA={target_lra}",
+        "-ar",
+        "44100",
+        output_path,
+    ]
 
 
 def _analyze_wav_pcm(file_path: Path) -> dict[str, Any]:

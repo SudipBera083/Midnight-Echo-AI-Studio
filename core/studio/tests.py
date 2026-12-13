@@ -1,5 +1,6 @@
 from unittest.mock import MagicMock, patch
 from django.db import IntegrityError
+from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
@@ -162,6 +163,8 @@ class CeleryAndAPITests(TestCase):
 
     def test_api_endpoints(self):
         client = APIClient()
+        op = get_user_model().objects.create_user(username="api_op", password="pw", is_staff=True)
+        client.force_authenticate(user=op)
         create_resp = client.post(
             "/api/v1/projects/",
             {"title": "Midnight Horizon", "language": "English", "target_genre": "Synthwave"},

@@ -25,23 +25,8 @@ from .monitoring import (
     safe_retry_project,
 )
 from .orchestrator import classify_failure
+from .permissions import IsMonitoringOperator
 from .security import redact_sensitive_text
-
-
-class IsMonitoringOperator(permissions.BasePermission):
-    """Require an authenticated staff/superuser or explicit monitoring change permission."""
-
-    message = "Operator authentication and staff privileges are required for this action."
-
-    def has_permission(self, request, view) -> bool:
-        user = getattr(request, "user", None)
-        if not user or not getattr(user, "is_authenticated", False):
-            return False
-        return bool(
-            getattr(user, "is_staff", False)
-            or getattr(user, "is_superuser", False)
-            or user.has_perm("studio.change_monitoringincident")
-        )
 
 
 class IncidentActionSerializer(serializers.Serializer):
@@ -122,6 +107,7 @@ def _paginate_queryset(queryset, request, default_size: int = 20, max_size: int 
 
 
 @api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsMonitoringOperator])
 def monitoring_summary(request):
     open_qs = MonitoringIncident.objects.filter(status=IncidentStatus.OPEN)
     ack_qs = MonitoringIncident.objects.filter(status=IncidentStatus.ACKNOWLEDGED)
@@ -184,6 +170,7 @@ def monitoring_run_now(request):
 
 
 @api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsMonitoringOperator])
 def monitoring_incidents_list(request):
     qs = MonitoringIncident.objects.select_related("project").all()
     status_filter = request.query_params.get("status")
@@ -211,6 +198,7 @@ def monitoring_incidents_list(request):
 
 
 @api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsMonitoringOperator])
 def monitoring_incident_detail(request, incident_id: str):
     try:
         incident = _get_incident_by_key(incident_id)
@@ -259,6 +247,7 @@ def monitoring_incident_resolve(request, incident_id: str):
 
 
 @api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsMonitoringOperator])
 def monitoring_executions_list(request):
     qs = AgentExecution.objects.select_related("project").all()
     status_filter = request.query_params.get("status")
@@ -302,11 +291,13 @@ def monitoring_executions_list(request):
 
 
 @api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsMonitoringOperator])
 def monitoring_reliability(request):
     return Response(compute_reliability_metrics())
 
 
 @api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsMonitoringOperator])
 def monitoring_project_detail(request, project_id: int):
     project = get_object_or_404(ProductionProject, pk=project_id)
     incidents = MonitoringIncidentSerializer(

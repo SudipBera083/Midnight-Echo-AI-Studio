@@ -1,7 +1,10 @@
-from rest_framework import status
-from rest_framework.decorators import api_view
+from rest_framework import permissions, status
+from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 
+from .permissions import IsStudioOperator
+
+from ai_providers.registry import get_provider_readiness_summary
 from .health_center import (
     PROVIDER_DEFINITIONS,
     check_provider_health,
@@ -12,6 +15,7 @@ from .serializers import ProviderHealthCheckSerializer
 
 
 @api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
 def providers_health_summary(request):
     """Return overall provider health summary across AI, YouTube, and infrastructure."""
     category = request.query_params.get("category")
@@ -23,6 +27,7 @@ def providers_health_summary(request):
 
 
 @api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
 def provider_health_detail(request, provider_id: str):
     """Return individual provider health details."""
     if provider_id not in PROVIDER_DEFINITIONS:
@@ -36,6 +41,7 @@ def provider_health_detail(request, provider_id: str):
 
 
 @api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
 def trigger_provider_health_check(request):
     """Trigger manual health check for one provider or all providers."""
     data = request.data if isinstance(request.data, dict) else {}
@@ -51,6 +57,7 @@ def trigger_provider_health_check(request):
 
 
 @api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
 def provider_health_history(request):
     """Return recent persistent provider health history."""
     provider_id = request.query_params.get("provider_id")
@@ -64,6 +71,14 @@ def provider_health_history(request):
 
 
 @api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
 def system_infrastructure_health(request):
     """Return overall infrastructure health."""
     return Response(run_all_health_checks(category="infrastructure", persist=False))
+
+
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def providers_readiness_dashboard(request):
+    """Return secret-free provider capability matrix and zero-cost-first selection status."""
+    return Response(get_provider_readiness_summary())

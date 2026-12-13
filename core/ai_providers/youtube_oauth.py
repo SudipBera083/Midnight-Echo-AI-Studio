@@ -30,6 +30,8 @@ YOUTUBE_OAUTH_SCOPES = [
 ]
 TOKEN_SETTING_KEY = "youtube_oauth_credentials_encrypted"
 STATE_SETTING_KEY = "youtube_oauth_pending_state"
+STATE_TTL_SECONDS = 600
+YOUTUBE_UPLOAD_SCOPE = "https://www.googleapis.com/auth/youtube.upload"
 
 
 def _get_fernet() -> Fernet:
@@ -105,13 +107,79 @@ class YouTubeOAuthManager:
         setting = SystemSetting.objects.filter(key=TOKEN_SETTING_KEY).first()
         has_token = bool(setting and setting.value.get("ciphertext"))
         scopes = setting.value.get("scopes", []) if has_token else []
+        expiry_str = setting.value.get("expiry", "") if has_token else ""
+        token_expired = False
+        if expiry_str:
+            try:
+                exp_dt = datetime.fromisoformat(expiry_str)
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=dt_timezone.utc)
+                token_expired = exp_dt <= datetime.now(dt_timezone.utc)
+            except ValueError:
+                token_expired = False
         return {
             "connected": has_token,
             "client_secrets_configured": secrets_ok,
+            "channel_id": setting.value.get("channel_id", "") if has_token else "",
             "channel_title": setting.value.get("channel_title", "") if has_token else "",
             "scopes": scopes,
             "analytics_authorized": YOUTUBE_ANALYTICS_SCOPE in scopes,
-            "expiry": setting.value.get("expiry", "") if has_token else "",
+            "expiry": expiry_str,
+            "token_expired": token_expired,
+        }
+
+    def get_readiness_status(self) -> dict[str, Any]:
+        """Return secret-free YouTube OAuth and channel upload readiness."""
+        conn = self.get_connection_status()
+        secrets_ok = conn["client_secrets_configured"]
+        has_token = conn["connected"]
+        token_expired = conn["token_expired"]
+        scopes = conn["scopes"]
+
+        token_data = load_encrypted_tokens() if has_token else None
+        decryption_ok = (not has_token) or (token_data is not None)
+        has_refresh = bool(token_data and token_data.get("refresh_token"))
+
+        missing: list[str] = []
+        if not secrets_ok:
+            missing.append("YOUTUBE_OAUTH_CLIENT_SECRETS_FILE")
+        if not self.redirect_uri:
+            missing.append("YOUTUBE_OAUTH_REDIRECT_URI")
+        if has_token and not decryption_ok:
+            missing.append("YOUTUBE_OAUTH_TOKEN_DECRYPTION_FAILED")
+        if not getattr(settings, "YOUTUBE_TOKEN_ENCRYPTION_KEY", ""):
+            missing.append("YOUTUBE_TOKEN_ENCRYPTION_KEY (optional; falling back to SECRET_KEY-derived key)")
+
+        if not secrets_ok:
+            oauth_status = "UNCONFIGURED"
+        elif not has_token:
+            oauth_status = "DISCONNECTED"
+        elif not decryption_ok:
+            oauth_status = "TOKEN_INVALID"
+        elif token_expired and not has_refresh:
+            oauth_status = "EXPIRED"
+        else:
+            oauth_status = "CONNECTED"
+
+        token_valid = bool(has_token and decryption_ok and (not token_expired or has_refresh))
+        upload_capable = bool(
+            secrets_ok and token_valid and YOUTUBE_UPLOAD_SCOPE in scopes
+        )
+        return {
+            "oauth_status": oauth_status,
+            "connected": has_token,
+            "client_secrets_configured": secrets_ok,
+            "redirect_uri_configured": bool(self.redirect_uri),
+            "token_valid": token_valid,
+            "token_expired": token_expired,
+            "has_refresh_token": has_refresh,
+            "channel_id": conn.get("channel_id", ""),
+            "channel_title": conn["channel_title"],
+            "upload_capable": upload_capable,
+            "analytics_authorized": conn["analytics_authorized"],
+            "scopes": scopes,
+            "expiry": conn["expiry"],
+            "missing_requirements": missing,
         }
 
     def has_analytics_scope(self) -> bool:
@@ -141,10 +209,27 @@ class YouTubeOAuthManager:
         return {"authorization_url": auth_url, "state": state}
 
     def exchange_code(self, code: str, state: str) -> dict[str, Any]:
+        if not code or not state:
+            raise ProviderError("Missing OAuth code or state parameter.")
         pending = SystemSetting.objects.filter(key=STATE_SETTING_KEY).first()
-        expected_state = pending.value.get("state") if pending and isinstance(pending.value, dict) else ""
+        pending_val = pending.value if pending and isinstance(pending.value, dict) else {}
+        expected_state = pending_val.get("state", "")
         if not expected_state or not secrets.compare_digest(expected_state, state):
             raise ProviderError("Invalid or expired OAuth state parameter.")
+        created_at_str = pending_val.get("created_at", "")
+        if not created_at_str:
+            SystemSetting.objects.filter(key=STATE_SETTING_KEY).delete()
+            raise ProviderError("Invalid or expired OAuth state parameter.")
+        try:
+            created_at = datetime.fromisoformat(created_at_str)
+            if created_at.tzinfo is None:
+                created_at = created_at.replace(tzinfo=dt_timezone.utc)
+            if (datetime.now(dt_timezone.utc) - created_at).total_seconds() > STATE_TTL_SECONDS:
+                SystemSetting.objects.filter(key=STATE_SETTING_KEY).delete()
+                raise ProviderError("OAuth state parameter has expired.")
+        except ValueError as exc:
+            SystemSetting.objects.filter(key=STATE_SETTING_KEY).delete()
+            raise ProviderError("Invalid OAuth state timestamp.") from exc
         if not self.client_secrets_file or not Path(self.client_secrets_file).exists():
             raise ProviderUnavailableError("YOUTUBE_OAUTH_CLIENT_SECRETS_FILE is missing.")
 
@@ -154,7 +239,12 @@ class YouTubeOAuthManager:
             state=state,
             redirect_uri=self.redirect_uri,
         )
-        flow.fetch_token(code=code)
+        try:
+            flow.fetch_token(code=code)
+        except Exception as exc:
+            raise ProviderError(
+                f"Failed to exchange OAuth authorization code: {redact_sensitive_text(str(exc))}"
+            ) from exc
         creds = flow.credentials
         existing = load_encrypted_tokens() or {}
         preserved_refresh = creds.refresh_token or existing.get("refresh_token")
@@ -179,6 +269,15 @@ class YouTubeOAuthManager:
         data = load_encrypted_tokens()
         if not data:
             raise ProviderUnavailableError("YouTube channel is not connected via OAuth 2.0.")
+        expiry_dt = None
+        if data.get("expiry"):
+            try:
+                parsed_exp = datetime.fromisoformat(data["expiry"])
+                if parsed_exp.tzinfo is not None:
+                    parsed_exp = parsed_exp.astimezone(dt_timezone.utc).replace(tzinfo=None)
+                expiry_dt = parsed_exp
+            except ValueError:
+                expiry_dt = None
         creds = Credentials(
             token=data.get("token"),
             refresh_token=data.get("refresh_token"),
@@ -186,8 +285,13 @@ class YouTubeOAuthManager:
             client_id=data.get("client_id"),
             client_secret=data.get("client_secret"),
             scopes=data.get("scopes", YOUTUBE_OAUTH_SCOPES),
+            expiry=expiry_dt,
         )
-        if creds.expired and creds.refresh_token:
+        if creds.expired:
+            if not creds.refresh_token:
+                raise ProviderUnavailableError(
+                    "YouTube OAuth token expired and no refresh token is available. Reconnect YouTube OAuth."
+                )
             try:
                 creds.refresh(GoogleAuthRequest())
                 data["token"] = creds.token
@@ -245,6 +349,7 @@ class YouTubePublisher:
         privacy_status: str = "private",
         publish_at_utc: datetime | None = None,
         progress_callback: Callable[[int], None] | None = None,
+        resumable_uri_callback: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         if privacy_status not in ("private", "unlisted", "public"):
             raise ProviderError(f"Invalid privacy_status: {privacy_status}")
@@ -274,8 +379,13 @@ class YouTubePublisher:
             request = yt.videos().insert(part="snippet,status", body=body, media_body=media)
 
             response = None
+            last_resumable_uri = ""
             while response is None:
                 chunk_status, response = request.next_chunk()
+                resumable_uri = getattr(request, "resumable_uri", None)
+                if resumable_uri and resumable_uri != last_resumable_uri and resumable_uri_callback:
+                    last_resumable_uri = str(resumable_uri)
+                    resumable_uri_callback(last_resumable_uri)
                 if chunk_status and progress_callback:
                     progress_callback(int(chunk_status.progress() * 100))
 
@@ -296,7 +406,9 @@ class YouTubePublisher:
     def upload_thumbnail(self, video_id: str, thumbnail_path: str) -> dict[str, Any]:
         try:
             yt = self._service()
-            media = MediaFileUpload(thumbnail_path, mimetype="image/png")
+            ext = Path(thumbnail_path).suffix.lower()
+            mimetype = "image/jpeg" if ext in (".jpg", ".jpeg") else "image/png"
+            media = MediaFileUpload(thumbnail_path, mimetype=mimetype)
             return yt.thumbnails().set(videoId=video_id, media_body=media).execute()
         except HttpError as exc:
             raise self._classify_http_error(exc) from exc

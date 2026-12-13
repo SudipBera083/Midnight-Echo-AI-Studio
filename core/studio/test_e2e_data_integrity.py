@@ -1,3 +1,4 @@
+from django.contrib.auth import get_user_model
 from django.db import IntegrityError, transaction
 from django.test import TestCase
 from rest_framework import status
@@ -17,6 +18,12 @@ from studio.monitoring import record_incident, resolve_incident
 
 
 class DatabaseAndDataIntegrityE2ETests(APITestCase):
+    def setUp(self):
+        self.operator = get_user_model().objects.create_user(
+            username="integrity_op", password="pw", is_staff=True
+        )
+        self.client.force_authenticate(user=self.operator)
+
     def test_unique_constraints_versioning_null_analytics_and_rollback(self):
         project = ProductionProject.objects.create(
             title="Integrity Track", language="English", target_genre="Ambient"
