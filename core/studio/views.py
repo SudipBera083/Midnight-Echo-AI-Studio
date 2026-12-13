@@ -4251,6 +4251,193 @@ def assemble_storyboard_video(request, project_id: int, storyboard_id: int):
 
 @api_view(["POST"])
 @permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def register_video_generation_as_scene(request, project_id: int, vg_id: int):
+    """Register a validated, imported VideoGeneration as a VideoScene on a project storyboard."""
+    from pathlib import Path
+    import math
+    from agents.video_assembly import probe_video_file
+
+    project = ProductionProject.objects.filter(pk=project_id).first()
+    if not project:
+        return Response({"detail": "Project not found."}, status=status.HTTP_404_NOT_FOUND)
+
+    vg = VideoGeneration.objects.filter(pk=vg_id, project=project).first()
+    if not vg:
+        return Response(
+            {"detail": "VideoGeneration not found for this project."},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+
+    data = request.data if isinstance(request.data, dict) else {}
+    raw_sb_id = data.get("storyboard_id")
+    if raw_sb_id is not None and str(raw_sb_id).strip() != "":
+        try:
+            sb_id = int(raw_sb_id)
+        except (TypeError, ValueError):
+            return Response({"detail": "storyboard_id must be a valid integer."}, status=status.HTTP_400_BAD_REQUEST)
+        storyboard = VideoStoryboard.objects.filter(pk=sb_id, project=project).first()
+        if not storyboard:
+            return Response(
+                {"detail": "VideoStoryboard not found for this project."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+    else:
+        storyboard = (
+            vg.storyboard
+            if vg.storyboard_id and vg.storyboard.project_id == project.pk
+            else project.storyboards.first()
+        )
+        if not storyboard:
+            return Response(
+                {"detail": "No VideoStoryboard found for this project."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+    latest_val = vg.validations.order_by("-created_at", "-id").first()
+    if not latest_val or not latest_val.passed:
+        return Response(
+            {"detail": "Latest VideoValidation must pass before registering as a VideoScene."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    media_path_str = (vg.output_file_path or "").strip()
+    media_path = Path(media_path_str) if media_path_str else None
+    if not media_path or not media_path.is_file():
+        return Response(
+            {"detail": "VideoGeneration media file is missing on disk."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    try:
+        probed = probe_video_file(media_path)
+        raw_dur = float(probed.get("duration_seconds") or 0.0)
+    except Exception as exc:
+        return Response(
+            {"detail": f"FFprobe media inspection failed: {exc}"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if not math.isfinite(raw_dur) or raw_dur <= 0.0:
+        return Response(
+            {"detail": "Probed video duration must be a positive finite number."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    duration_seconds = round(raw_dur, 3)
+
+    raw_scene_num = data.get("scene_number")
+    explicit_scene_num: int | None = None
+    if raw_scene_num is not None and str(raw_scene_num).strip() != "":
+        if isinstance(raw_scene_num, bool):
+            return Response({"detail": "scene_number must be a positive integer."}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            explicit_scene_num = int(raw_scene_num)
+        except (TypeError, ValueError):
+            return Response({"detail": "scene_number must be a positive integer."}, status=status.HTTP_400_BAD_REQUEST)
+        if explicit_scene_num <= 0:
+            return Response({"detail": "scene_number must be a positive integer."}, status=status.HTTP_400_BAD_REQUEST)
+
+    raw_start = data.get("start_time_seconds")
+    explicit_start: float | None = None
+    if raw_start is not None and str(raw_start).strip() != "":
+        try:
+            explicit_start = float(raw_start)
+        except (TypeError, ValueError):
+            return Response({"detail": "start_time_seconds must be a non-negative number."}, status=status.HTTP_400_BAD_REQUEST)
+        if not math.isfinite(explicit_start) or explicit_start < 0.0:
+            return Response({"detail": "start_time_seconds must be a non-negative number."}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        with transaction.atomic():
+            locked_sb = VideoStoryboard.objects.select_for_update().get(pk=storyboard.pk)
+            existing_scenes = list(locked_sb.scenes.order_by("scene_number"))
+
+            if explicit_scene_num is not None:
+                if any(s.scene_number == explicit_scene_num for s in existing_scenes):
+                    return Response(
+                        {"detail": f"Scene number {explicit_scene_num} already exists on storyboard #{locked_sb.pk}."},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                scene_number = explicit_scene_num
+            else:
+                max_num = max((s.scene_number for s in existing_scenes), default=0)
+                scene_number = max_num + 1
+
+            prior_total = sum(
+                max(0.0, float(s.end_time_seconds) - float(s.start_time_seconds))
+                for s in existing_scenes
+            )
+            start_time = round(explicit_start if explicit_start is not None else prior_total, 3)
+            end_time = round(start_time + duration_seconds, 3)
+
+            scene = VideoScene.objects.create(
+                storyboard=locked_sb,
+                scene_number=scene_number,
+                scene_title=str(data.get("scene_title") or f"Scene {scene_number}").strip()[:200],
+                start_time_seconds=start_time,
+                end_time_seconds=end_time,
+                visual_description=str(
+                    data.get("visual_description")
+                    or f"Manually imported video clip from VideoGeneration #{vg.pk}."
+                ).strip(),
+                video_prompt=str(
+                    data.get("video_prompt")
+                    or vg.approval_notes
+                    or f"Imported from gemini_manual_import (VideoGeneration #{vg.pk})."
+                ).strip(),
+                model_used="gemini_manual_import",
+                scene_file_path=str(media_path),
+                status=ExecutionStatus.COMPLETED,
+                is_approved=False,
+            )
+
+            all_scenes = list(locked_sb.scenes.order_by("scene_number"))
+            total_registered_scene_duration = round(
+                sum(max(0.0, float(s.end_time_seconds) - float(s.start_time_seconds)) for s in all_scenes),
+                3,
+            )
+    except IntegrityError:
+        return Response(
+            {"detail": "Duplicate scene number conflict on this storyboard."},
+            status=status.HTTP_409_CONFLICT,
+        )
+
+    mg = storyboard.music_generation
+    music_duration_seconds: float | None = None
+    if mg is not None:
+        audio_val = mg.validations.filter(passed=True).order_by("-created_at", "-id").first()
+        raw_music_dur = (
+            getattr(audio_val, "duration_seconds", None)
+            if audio_val and getattr(audio_val, "duration_seconds", None)
+            else getattr(mg, "duration_seconds", None)
+        )
+        if raw_music_dur is not None and float(raw_music_dur) > 0:
+            music_duration_seconds = round(float(raw_music_dur), 3)
+
+    remaining_video_duration_seconds = (
+        round(max(0.0, music_duration_seconds - total_registered_scene_duration), 3)
+        if music_duration_seconds is not None
+        else None
+    )
+    duration_warning = bool(
+        music_duration_seconds is not None
+        and total_registered_scene_duration < music_duration_seconds
+    )
+
+    payload = VideoSceneSerializer(scene).data
+    payload.update(
+        {
+            "duration_seconds": duration_seconds,
+            "source_video_generation_id": vg.pk,
+            "total_registered_scene_duration": total_registered_scene_duration,
+            "music_duration_seconds": music_duration_seconds,
+            "remaining_video_duration_seconds": remaining_video_duration_seconds,
+            "duration_warning": duration_warning,
+        }
+    )
+    return Response(payload, status=status.HTTP_201_CREATED)
+
+
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
 def gemini_workspace_import_asset(request, project_id: int):
     """Import operator-generated Gemini files or text into a production project (unapproved by default)."""
     from .gemini_workspace import import_gemini_asset
