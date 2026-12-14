@@ -19,24 +19,51 @@ class ChatGPTExtractionError(RuntimeError):
 def parse_chatgpt_response(response_text: str) -> dict[str, str]:
     """
     Extract both `lyrics` and `gemini_prompt` sections from ChatGPT's response.
-    Supports markers like `[LYRICS]` / `## Lyrics` and `[GEMINI_PROMPT]` / `## Gemini Prompt`.
+    Supports legacy `[LYRICS]` / `[GEMINI_PROMPT]` markers, Markdown headings,
+    and numbered Creative Engine headings (`1. Original Lyrics`, `2. Gemini Music Generation Prompt`).
     Raises ChatGPTExtractionError if either expected section is missing.
     """
     text = (response_text or "").strip()
     if not text:
         raise ChatGPTExtractionError("ChatGPT response is empty.")
 
+    lyrics_heading = (
+        r"(?:\[\s*LYRICS\s*\]|#{1,3}\s*(?:1\.\s*)?(?:Original\s+)?Lyrics\b[^\n]*|(?:^|\n)\s*1\.\s*(?:Original\s+)?Lyrics\b[^\n]*)"
+    )
+    prompt_heading = (
+        r"(?:\[\s*GEMINI[_\s]*PROMPT\s*\]|#{1,3}\s*(?:2\.\s*)?(?:Gemini(?:\s+Music)?(?:\s+Generation)?\s+Prompt|Music\s+Prompt)\b[^\n]*|(?:^|\n)\s*2\.\s*(?:Gemini(?:\s+Music)?(?:\s+Generation)?\s+Prompt|Music\s+Prompt)\b[^\n]*)"
+    )
+    next_section = (
+        r"(?:(?:\n|\A)\s*(?:#{1,3}\s*)?3\.\s+[^\n]+|\n\s*Copy production prompt\b|\Z)"
+    )
+
     lyrics_match = re.search(
-        r"(?is)(?:\[\s*LYRICS\s*\]|#{1,3}\s*Lyrics\b[^\n]*)\s*(.+?)(?=(?:\[\s*GEMINI[_\s]*PROMPT\s*\]|#{1,3}\s*(?:Gemini(?:\s+Music)?\s+Prompt|Music\s+Prompt)\b)|\Z)",
+        rf"(?is){lyrics_heading}\s*(.+?)(?={prompt_heading}|\Z)",
         text,
     )
     prompt_match = re.search(
-        r"(?is)(?:\[\s*GEMINI[_\s]*PROMPT\s*\]|#{1,3}\s*(?:Gemini(?:\s+Music)?\s+Prompt|Music\s+Prompt)\b[^\n]*)\s*(.+?)\Z",
+        rf"(?is){prompt_heading}\s*(.+?)(?={next_section})",
         text,
     )
 
     lyrics = lyrics_match.group(1).strip() if lyrics_match else ""
     gemini_prompt = prompt_match.group(1).strip() if prompt_match else ""
+
+    if gemini_prompt:
+        # Strip optional Creative Engine sublabels at the top of the prompt section
+        cleaned_lines: list[str] = []
+        stripping_header = True
+        for line in gemini_prompt.splitlines():
+            s = line.strip()
+            if stripping_header and (
+                not s
+                or re.match(r"(?i)^production prompt v[\d.]+$", s)
+                or re.match(r"(?i)^ready to use$", s)
+            ):
+                continue
+            stripping_header = False
+            cleaned_lines.append(line)
+        gemini_prompt = "\n".join(cleaned_lines).strip()
 
     if not lyrics or not gemini_prompt:
         raise ChatGPTExtractionError(
@@ -87,6 +114,7 @@ class ChatGPTController:
             inp.press("Enter")
 
         raw_response = self._wait_for_response(page, prior_count=prior_count)
+        logger.info("Extracted ChatGPT response (%d chars).", len(raw_response))
         self.browser.save_sanitized_screenshot(page, "chatgpt_response_ready")
         parsed = parse_chatgpt_response(raw_response)
         return {
@@ -95,8 +123,24 @@ class ChatGPTController:
             "raw_length": len(raw_response),
         }
 
+    @staticmethod
+    def _clean_fallback_response_text(raw_segment: str) -> str:
+        """Strip trailing ChatGPT UI chrome while preserving the assistant response."""
+        text = (raw_segment or "").strip()
+        if not text:
+            return ""
+        text = re.split(r"(?im)^\s*(?:You said:|ChatGPT can make mistakes\.|Latest response)\b", text, maxsplit=1)[0]
+        return text.strip()
+
     def _count_assistant_messages(self, page) -> int:
         for sel in self.selectors.assistant_message:
+            try:
+                cnt = page.locator(sel).count()
+                if cnt > 0:
+                    return cnt
+            except Exception:
+                continue
+        for sel in self.selectors.assistant_turn_heading:
             try:
                 cnt = page.locator(sel).count()
                 if cnt > 0:
@@ -112,6 +156,20 @@ class ChatGPTController:
                 cnt = loc.count()
                 if cnt > 0:
                     return (loc.nth(cnt - 1).inner_text() or "").strip()
+            except Exception:
+                continue
+
+        # Fallback: extract latest "ChatGPT said:" turn under <main>
+        for sel in self.selectors.assistant_turn_heading:
+            try:
+                if page.locator(sel).count() > 0:
+                    main_loc = page.locator("main")
+                    container_text = (
+                        main_loc.first.inner_text() if main_loc.count() > 0 else (page.inner_text("body") or "")
+                    )
+                    parts = re.split(r"(?im)^\s*ChatGPT said:\s*$", container_text)
+                    if len(parts) > 1:
+                        return self._clean_fallback_response_text(parts[-1])
             except Exception:
                 continue
         return ""

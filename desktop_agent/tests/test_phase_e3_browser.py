@@ -183,3 +183,121 @@ def test_playwright_mock_chatgpt_gemini_login_captcha_and_downloads(tmp_path: Pa
     finally:
         browser.stop()
         server.shutdown()
+
+
+def test_parse_chatgpt_response_creative_engine_and_edge_cases():
+    # B & D: Exact observed numbered Creative Engine format with sublabels and section 3 stop
+    creative_engine_text = """Midnight Echo Audio | Song Development
+1. Original Lyrics
+ECHOES OF DAWN
+
+[Verse 1]
+The river sleeps beneath the sky,
+A thousand dreams are drifting by.
+
+[Chorus]
+Oh, echoes of dawn, carry me home.
+
+2. Gemini Music Generation Prompt
+
+Production prompt v1.0
+
+Ready to use
+
+Create an original English-language ambient acoustic song titled "Echoes of Dawn".
+
+Tempo: 76 BPM.
+Avoid heavy percussion.
+
+Copy production prompt
+3. Creative Direction & Quality Targets
+Acoustic guitar should remain the emotional foundation.
+"""
+    parsed = parse_chatgpt_response(creative_engine_text)
+    assert "[Verse 1]" in parsed["lyrics"]
+    assert "The river sleeps beneath the sky," in parsed["lyrics"]
+    assert "Create an original English-language ambient acoustic song" in parsed["gemini_prompt"]
+    assert "Tempo: 76 BPM." in parsed["gemini_prompt"]
+    assert "Production prompt v1.0" not in parsed["gemini_prompt"]
+    assert "Ready to use" not in parsed["gemini_prompt"]
+    assert "Creative Direction & Quality Targets" not in parsed["gemini_prompt"]
+    assert "Copy production prompt" not in parsed["gemini_prompt"]
+
+    # C: Optional Markdown heading markers
+    md_text = "## 1. Original Lyrics\nLine 1\nLine 2\n## 2. Gemini Music Generation Prompt\nPrompt line 1\nPrompt line 2\n### 3. Notes\nIgnore me"
+    parsed_md = parse_chatgpt_response(md_text)
+    assert parsed_md["lyrics"] == "Line 1\nLine 2"
+    assert parsed_md["gemini_prompt"] == "Prompt line 1\nPrompt line 2"
+
+    # E, F, G: Missing lyrics, missing prompt, empty response
+    with pytest.raises(ChatGPTExtractionError):
+        parse_chatgpt_response("2. Gemini Music Generation Prompt\nOnly prompt")
+    with pytest.raises(ChatGPTExtractionError):
+        parse_chatgpt_response("1. Original Lyrics\nOnly lyrics")
+    with pytest.raises(ChatGPTExtractionError):
+        parse_chatgpt_response("   ")
+
+    # H: Long lyrics and prompts without truncation
+    long_lyrics = "\n".join(f"Verse line {i} with river and dawn imagery" for i in range(120))
+    long_prompt = "\n".join(f"Prompt detail {i}: acoustic guitar and bansuri flute" for i in range(80))
+    parsed_long = parse_chatgpt_response(
+        f"1. Original Lyrics\n{long_lyrics}\n\n2. Gemini Music Generation Prompt\n{long_prompt}\n3. Creative Direction\nDone"
+    )
+    assert "Verse line 119" in parsed_long["lyrics"]
+    assert "Prompt detail 79" in parsed_long["gemini_prompt"]
+
+
+def test_chatgpt_dom_fallback_latest_turn_stability_and_chrome_exclusion(tmp_path: Path):
+    # I, J, K, L: Mock ChatGPT page using <main> + <h4>ChatGPT said:</h4> (zero article / data-message-author-role)
+    site = tmp_path / "site_fallback"
+    site.mkdir()
+    (site / "chatgpt_fallback.html").write_text(
+        """<!doctype html><html><head><meta charset="utf-8" /></head><body>
+        <main>
+          <h4>You said:</h4>
+          <div>Previous user prompt should be excluded</div>
+          <h4>ChatGPT said:</h4>
+          <div>Previous assistant turn should be excluded</div>
+          <div id="prompt-box" contenteditable="true" role="textbox"></div>
+          <button data-testid="send-button" onclick="send()">Send</button>
+          <div id="latest-slot"></div>
+        </main>
+        <script>
+          function send() {
+            const slot = document.getElementById('latest-slot');
+            slot.innerHTML = '<h4>You said:</h4><div>Current user prompt should be excluded</div>'
+              + '<button data-testid="stop-button">Stop</button>'
+              + '<h4>ChatGPT said:</h4><div id="stream">1. Original Lyrics\\nStreaming...</div>';
+            setTimeout(() => {
+              const stop = document.querySelector("[data-testid='stop-button']");
+              if (stop) stop.remove();
+              document.getElementById('stream').innerText =
+                "1. Original Lyrics\\n[Verse 1]\\nMist on the river\\n\\n2. Gemini Music Generation Prompt\\n76 BPM acoustic bansuri\\n\\n3. Creative Direction & Quality Targets\\nKeep warm\\n\\nLatest response\\nChatGPT can make mistakes. Check important info.";
+            }, 250);
+          }
+        </script></body></html>""",
+        encoding="utf-8",
+    )
+
+    server, base_url = _start_mock_server(site)
+    browser = BrowserController(
+        tmp_path / "profile",
+        tmp_path / "downloads",
+        tmp_path / "shots",
+        headless=True,
+    )
+    try:
+        browser.start()
+        cg = ChatGPTController(browser, response_timeout_seconds=15.0)
+        res = cg.submit_and_extract(f"{base_url}/chatgpt_fallback.html", "New dawn idea")
+        assert "Mist on the river" in res["retrieved_lyrics"]
+        assert "76 BPM acoustic bansuri" in res["retrieved_prompt"]
+        # K & L: Previous turns, user prompts, and trailing UI chrome excluded
+        assert "Previous assistant turn" not in res["retrieved_lyrics"]
+        assert "Current user prompt" not in res["retrieved_lyrics"]
+        assert "Latest response" not in res["retrieved_prompt"]
+        assert "ChatGPT can make mistakes" not in res["retrieved_prompt"]
+        assert "Streaming..." not in res["retrieved_lyrics"]
+    finally:
+        browser.stop()
+        server.shutdown()

@@ -27,6 +27,10 @@ class ChatGPTSelectors:
         ".assistant-message",
         "article",
     )
+    assistant_turn_heading: tuple[str, ...] = (
+        "main h4:has-text('ChatGPT said:')",
+        "h4:has-text('ChatGPT said:')",
+    )
 
 
 @dataclass(frozen=True)
