@@ -175,6 +175,25 @@ class BrowserController:
         self._playwright = None
         self._attached_via_cdp = False
 
+    def list_tab_urls(self) -> list[str]:
+        """Return URLs of open, non-closed tabs in the active browser context."""
+        if self._context is None:
+            return []
+        try:
+            return [str(p.url or "") for p in self._context.pages if not p.is_closed()]
+        except Exception:
+            return []
+
+    def detect_target_tabs(self) -> dict[str, Any]:
+        """Detect whether ChatGPT and Gemini tabs are currently open without modifying them."""
+        urls = self.list_tab_urls()
+        lowered = [u.lower() for u in urls]
+        return {
+            "tab_count": len(urls),
+            "chatgpt_detected": any("chatgpt.com" in u for u in lowered),
+            "gemini_detected": any("gemini.google.com" in u for u in lowered),
+        }
+
     def save_sanitized_screenshot(self, page: Page, label: str) -> str | None:
         """
         Capture a diagnostic screenshot at key transitions.

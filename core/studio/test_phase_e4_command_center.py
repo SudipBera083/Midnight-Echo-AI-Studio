@@ -72,6 +72,28 @@ class PhaseE4CommandCenterTests(APITestCase):
             res = getattr(self.client, method)(url)
             self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN)
 
+    def test_session_login_and_authenticated_desktop_job_polling(self):
+        # Missing credentials -> 401
+        self.assertEqual(self.client.get("/api/v1/desktop-jobs/next/").status_code, status.HTTP_401_UNAUTHORIZED)
+
+        # Invalid credentials -> 401
+        res_bad = self.client.post(
+            "/api/v1/auth/login/",
+            {"username": "e4_op", "password": "wrong-password"},
+            format="json",
+        )
+        self.assertEqual(res_bad.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        # Valid operator session login -> 200 and authenticated polling -> 200
+        res_ok = self.client.post(
+            "/api/v1/auth/login/",
+            {"username": "e4_op", "password": "pw"},
+            format="json",
+        )
+        self.assertEqual(res_ok.status_code, status.HTTP_200_OK)
+        res_poll = self.client.get("/api/v1/desktop-jobs/next/?agent_name=windows-desktop-agent-1")
+        self.assertEqual(res_poll.status_code, status.HTTP_200_OK)
+
     def test_agent_status_browser_offline_and_online_transitions(self):
         self.client.force_authenticate(user=self.operator)
         res_initial = self.client.get("/api/v1/desktop-jobs/agent-status/")

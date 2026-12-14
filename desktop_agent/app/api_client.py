@@ -39,6 +39,7 @@ class BackendAPIClient:
         if not self._username or not self._password:
             raise BackendAPIError("Operator credentials (MIDNIGHT_ECHO_AGENT_USER / PASSWORD) are not set.")
         url = f"{self.base_url}/auth/login/"
+        logger.info("Authenticating Desktop Agent '%s' against %s", self.agent_name, url)
         try:
             resp = self.session.post(
                 url,
@@ -53,9 +54,10 @@ class BackendAPIClient:
         if csrf:
             self.session.headers.update({"X-CSRFToken": csrf})
         self._authenticated = True
+        logger.info("Authenticated Desktop Agent '%s' (HTTP %s).", self.agent_name, resp.status_code)
 
     def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any] | list[Any]:
-        if not self._authenticated and self._username and self._password:
+        if not self._authenticated:
             self.authenticate()
         url = f"{self.base_url}/{path.lstrip('/')}"
         kwargs.setdefault("timeout", self.timeout_seconds)

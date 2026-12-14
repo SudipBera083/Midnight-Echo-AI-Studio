@@ -129,8 +129,31 @@ def run_agent_loop(*, max_cycles: int | None = None) -> None:
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
 
+    logger.info("Starting backend authentication...")
+    try:
+        api.authenticate()
+    except BackendAPIError as exc:
+        logger.error("Authentication failed: %s", exc)
+        return
+    logger.info("Backend authentication succeeded; starting download monitor and recovery.")
+
+    if browser is not None and cfg.browser_cdp_url:
+        try:
+            logger.info("Connecting to dedicated Chrome CDP at %s...", cfg.browser_cdp_url)
+            browser.start()
+            tabs = browser.detect_target_tabs()
+            logger.info(
+                "CDP connected (tabs=%d, chatgpt_tab=%s, gemini_tab=%s).",
+                tabs["tab_count"],
+                tabs["chatgpt_detected"],
+                tabs["gemini_detected"],
+            )
+        except Exception as exc:
+            logger.warning("Dedicated Chrome CDP not ready yet (%s); will report browser_connected=false until available.", exc)
+
     monitor.start()
     try:
+        logger.info("Running startup recovery reconciliation...")
         rec = reconcile_unfinished_jobs(store, api)
         logger.info(
             "Startup recovery: resumable=%d paused=%d terminal=%d",
@@ -146,17 +169,34 @@ def run_agent_loop(*, max_cycles: int | None = None) -> None:
             if match:
                 manager.run_job(match)
 
+        logger.info("Entering backend job polling loop (interval=%.1fs)...", cfg.poll_interval_seconds)
         cycles = 0
         while not stop_requested:
             if max_cycles is not None and cycles >= max_cycles:
                 break
             cycles += 1
             try:
+                if browser is not None and cfg.browser_cdp_url and not browser.is_alive():
+                    if cycles == 1 or cycles % 6 == 0:
+                        try:
+                            browser.start()
+                            tabs = browser.detect_target_tabs()
+                            logger.info(
+                                "Re-attached to Chrome CDP (tabs=%d, chatgpt_tab=%s, gemini_tab=%s).",
+                                tabs["tab_count"],
+                                tabs["chatgpt_detected"],
+                                tabs["gemini_detected"],
+                            )
+                        except Exception:
+                            pass
                 browser_connected = browser.is_alive() if browser is not None else False
                 claimed = manager.claim_and_initialize(browser_connected=browser_connected)
                 if claimed:
+                    logger.info("Claimed job #%s; executing.", claimed["backend_job"].get("id"))
                     manager.run_job(claimed["backend_job"])
                 else:
+                    if cycles == 1 or cycles % 6 == 0:
+                        logger.info("Polling active (cycle=%d, browser_connected=%s): no queued jobs.", cycles, browser_connected)
                     time.sleep(cfg.poll_interval_seconds)
             except BackendAPIError as exc:
                 logger.warning("Backend poll error: %s", exc)
