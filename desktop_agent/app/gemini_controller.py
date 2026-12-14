@@ -44,8 +44,7 @@ class GeminiController:
         if not gemini_url or not gemini_url.strip():
             raise ValueError("Gemini URL must be configured.")
 
-        page = self.browser.ensure_page()
-        page.goto(gemini_url.strip(), wait_until="domcontentloaded")
+        page = self.browser.navigate(gemini_url.strip(), wait_until="domcontentloaded")
 
         sess = check_gemini_session(page, selectors=self.selectors)
         if not sess.ok:

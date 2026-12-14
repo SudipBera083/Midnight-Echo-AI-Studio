@@ -90,8 +90,7 @@ class ChatGPTController:
         if not project_url or not project_url.strip():
             raise ValueError("ChatGPT Project URL must be configured by the operator (never invented).")
 
-        page = self.browser.ensure_page()
-        page.goto(project_url.strip(), wait_until="domcontentloaded")
+        page = self.browser.navigate(project_url.strip(), wait_until="domcontentloaded")
 
         sess = check_chatgpt_session(page, selectors=self.selectors)
         if not sess.ok:
