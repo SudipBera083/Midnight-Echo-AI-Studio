@@ -507,6 +507,8 @@ def submit_desktop_job_feedback(
         locked.status = DesktopJobStatus.COMPLETED
         locked.current_step = "approved_and_imported"
         locked.imported_asset_id = str(aud_rec.get("id", ""))
+        if not locked.downloaded_file_path and aud_rec.get("file_path"):
+            locked.downloaded_file_path = str(aud_rec["file_path"]).strip()[:500]
         logs = list(locked.action_log or [])
         logs.append(
             {
