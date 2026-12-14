@@ -44,7 +44,7 @@ ORDERED_EXECUTION_STEPS: tuple[AgentState, ...] = (
 
 ALLOWED_TRANSITIONS: dict[AgentState, frozenset[AgentState]] = {
     AgentState.IDLE: frozenset({AgentState.CLAIMED}),
-    AgentState.CLAIMED: frozenset({AgentState.CHECKING_SESSION, AgentState.PAUSED, AgentState.FAILED}),
+    AgentState.CLAIMED: frozenset({AgentState.CHECKING_SESSION, AgentState.OPEN_GEMINI, AgentState.PAUSED, AgentState.FAILED}),
     AgentState.CHECKING_SESSION: frozenset({AgentState.OPEN_CHATGPT, AgentState.PAUSED, AgentState.FAILED}),
     AgentState.OPEN_CHATGPT: frozenset({AgentState.SUBMIT_IDEA, AgentState.PAUSED, AgentState.FAILED}),
     AgentState.SUBMIT_IDEA: frozenset({AgentState.EXTRACT_RESPONSE, AgentState.PAUSED, AgentState.FAILED}),
@@ -120,6 +120,27 @@ class JobManager:
 
         completed_set = set(local.get("completed_steps") or [])
         current_state = AgentState(local["status"])
+        job_type = str(backend_job.get("job_type") or "")
+        input_payload = backend_job.get("input_payload") or {}
+        lyrics_approved = bool(isinstance(input_payload, dict) and input_payload.get("lyrics_approved"))
+        require_lyrics_approval = bool(
+            isinstance(input_payload, dict) and input_payload.get("require_lyrics_approval")
+        )
+
+        # If backend confirms lyrics were explicitly approved, never regenerate ChatGPT steps
+        if (
+            job_type == "FULL_SONG_LOOP"
+            and lyrics_approved
+            and str(backend_job.get("retrieved_lyrics") or "").strip()
+            and str(backend_job.get("retrieved_prompt") or "").strip()
+        ):
+            for pre_step in (
+                AgentState.CHECKING_SESSION,
+                AgentState.OPEN_CHATGPT,
+                AgentState.SUBMIT_IDEA,
+                AgentState.EXTRACT_RESPONSE,
+            ):
+                completed_set.add(str(pre_step))
 
         for step in ORDERED_EXECUTION_STEPS:
             if str(step) in completed_set:
@@ -181,6 +202,23 @@ class JobManager:
                     extra_data=step_output if isinstance(step_output, dict) else None,
                 )
                 completed_set.add(str(step))
+
+                if (
+                    step == AgentState.EXTRACT_RESPONSE
+                    and job_type == "FULL_SONG_LOOP"
+                    and require_lyrics_approval
+                    and not lyrics_approved
+                ):
+                    self.api_client.pause_for_human(
+                        backend_job_id,
+                        status="WAITING_FOR_HUMAN_FEEDBACK",
+                        reason="Lyrics and Gemini prompt extracted; awaiting explicit human lyrics approval.",
+                        retrieved_lyrics=extra_hb.get("retrieved_lyrics"),
+                        retrieved_prompt=extra_hb.get("retrieved_prompt"),
+                    )
+                    return self.store.update_status(
+                        job_uuid, str(AgentState.PAUSED), current_step=str(AgentState.EXTRACT_RESPONSE)
+                    )
 
                 if step == AgentState.WAIT_USER_APPROVAL:
                     self.api_client.pause_for_human(

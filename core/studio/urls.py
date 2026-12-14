@@ -133,6 +133,11 @@ urlpatterns = [
         views.desktop_job_approve_track,
         name="api-desktop-job-approve-track",
     ),
+    path(
+        "desktop-jobs/<int:job_id>/approve-lyrics/",
+        views.desktop_job_approve_lyrics,
+        name="api-desktop-job-approve-lyrics",
+    ),
     path("health/", views.system_health, name="api-health"),
     path("providers/health/", health_views.providers_health_summary, name="api-providers-health"),
     path("providers/readiness/", health_views.providers_readiness_dashboard, name="api-providers-readiness"),

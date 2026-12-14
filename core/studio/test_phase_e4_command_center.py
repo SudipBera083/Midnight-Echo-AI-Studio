@@ -94,6 +94,81 @@ class PhaseE4CommandCenterTests(APITestCase):
         res_poll = self.client.get("/api/v1/desktop-jobs/next/?agent_name=windows-desktop-agent-1")
         self.assertEqual(res_poll.status_code, status.HTTP_200_OK)
 
+    def test_pre_gemini_lyrics_approval_gate_duplicate_wrong_job_and_rejection(self):
+        job = DesktopAutomationJob.objects.create(
+            project=self.project,
+            job_type=DesktopJobType.FULL_SONG_LOOP,
+            status=DesktopJobStatus.WAITING_FOR_HUMAN_FEEDBACK,
+            current_step="EXTRACT_RESPONSE",
+            retrieved_lyrics="[Verse 1]\nDawn river",
+            retrieved_prompt="76 BPM ambient acoustic",
+        )
+        other_proj = ProductionProject.objects.create(title="Wrong Project", owner=self.operator)
+
+        # Unauthenticated -> 401; non-operator -> 403
+        self.client.force_authenticate(user=None)
+        self.assertEqual(
+            self.client.post(f"/api/v1/desktop-jobs/{job.pk}/approve-lyrics/", {}, format="json").status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+        self.client.force_authenticate(user=self.regular_user)
+        self.assertEqual(
+            self.client.post(f"/api/v1/desktop-jobs/{job.pk}/approve-lyrics/", {}, format="json").status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        # Wrong project_id -> 404; non-existent job -> 404
+        self.client.force_authenticate(user=self.operator)
+        self.assertEqual(
+            self.client.post(
+                f"/api/v1/desktop-jobs/{job.pk}/approve-lyrics/",
+                {"project_id": other_proj.pk},
+                format="json",
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+        self.assertEqual(
+            self.client.post("/api/v1/desktop-jobs/999999/approve-lyrics/", {}, format="json").status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+        # Explicit approval transitions WAITING_FOR_HUMAN_FEEDBACK -> QUEUED for OPEN_GEMINI
+        res_app = self.client.post(
+            f"/api/v1/desktop-jobs/{job.pk}/approve-lyrics/",
+            {"project_id": self.project.pk, "notes": "Lyrics look great"},
+            format="json",
+        )
+        self.assertEqual(res_app.status_code, status.HTTP_200_OK)
+        self.assertTrue(res_app.data["lyrics_approved"])
+        self.assertEqual(res_app.data["next_stage"], "OPEN_GEMINI")
+        self.assertEqual(res_app.data["job"]["status"], DesktopJobStatus.QUEUED)
+        self.assertTrue(res_app.data["job"]["input_payload"]["lyrics_approved"])
+
+        # Duplicate approval rejected -> 400
+        res_dup = self.client.post(
+            f"/api/v1/desktop-jobs/{job.pk}/approve-lyrics/",
+            {"project_id": self.project.pk},
+            format="json",
+        )
+        self.assertEqual(res_dup.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Rejection/cancel preserves lyrics & prompt and never proceeds to Gemini
+        job2 = DesktopAutomationJob.objects.create(
+            project=self.project,
+            job_type=DesktopJobType.FULL_SONG_LOOP,
+            status=DesktopJobStatus.WAITING_FOR_HUMAN_FEEDBACK,
+            retrieved_lyrics="Preserved rejected lyrics",
+            retrieved_prompt="Preserved prompt",
+        )
+        res_cancel = self.client.post(
+            f"/api/v1/desktop-jobs/{job2.pk}/submit-feedback/",
+            {"action": "cancel", "feedback": "Lyrics rejected by operator"},
+            format="json",
+        )
+        self.assertEqual(res_cancel.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_cancel.data["job"]["status"], DesktopJobStatus.CANCELLED)
+        self.assertEqual(res_cancel.data["job"]["retrieved_lyrics"], "Preserved rejected lyrics")
+
     def test_agent_status_browser_offline_and_online_transitions(self):
         self.client.force_authenticate(user=self.operator)
         res_initial = self.client.get("/api/v1/desktop-jobs/agent-status/")

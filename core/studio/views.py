@@ -4531,6 +4531,48 @@ def desktop_job_approve_track(request, job_id: int):
 
 @api_view(["POST"])
 @permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def desktop_job_approve_lyrics(request, job_id: int):
+    """Explicitly approve persisted lyrics & Gemini prompt to resume a FULL_SONG_LOOP job at Gemini."""
+    from .desktop_jobs import approve_desktop_job_lyrics
+    from .models import DesktopAutomationJob
+
+    job = DesktopAutomationJob.objects.select_related("project").filter(pk=job_id).first()
+    if not job:
+        return Response({"detail": "DesktopAutomationJob not found."}, status=status.HTTP_404_NOT_FOUND)
+
+    data = request.data if isinstance(request.data, dict) else {}
+    req_proj = data.get("project_id")
+    if req_proj is not None and str(req_proj).strip() != "":
+        try:
+            if int(req_proj) != job.project_id:
+                return Response(
+                    {"detail": "Job does not belong to the specified project."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+        except (TypeError, ValueError):
+            return Response({"detail": "Invalid project_id."}, status=status.HTTP_400_BAD_REQUEST)
+
+    actor = getattr(getattr(request, "user", None), "username", "") or "studio_operator"
+    try:
+        updated = approve_desktop_job_lyrics(
+            job,
+            actor=actor,
+            notes=str(data.get("notes") or ""),
+        )
+        return Response(
+            {
+                "job": DesktopAutomationJobSerializer(updated).data,
+                "lyrics_approved": True,
+                "next_stage": "OPEN_GEMINI",
+            },
+            status=status.HTTP_200_OK,
+        )
+    except ValueError as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
 def register_video_generation_as_scene(request, project_id: int, vg_id: int):
     """Register a validated, imported VideoGeneration as a VideoScene on a project storyboard."""
     from pathlib import Path

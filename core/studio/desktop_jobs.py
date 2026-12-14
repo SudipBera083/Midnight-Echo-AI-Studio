@@ -57,7 +57,7 @@ ALLOWED_JOB_TRANSITIONS: dict[str, frozenset[str]] = {
         {DesktopJobStatus.RUNNING, DesktopJobStatus.FAILED, DesktopJobStatus.CANCELLED}
     ),
     DesktopJobStatus.WAITING_FOR_HUMAN_FEEDBACK: frozenset(
-        {DesktopJobStatus.COMPLETED, DesktopJobStatus.CANCELLED}
+        {DesktopJobStatus.QUEUED, DesktopJobStatus.COMPLETED, DesktopJobStatus.CANCELLED}
     ),
     DesktopJobStatus.COMPLETED: frozenset(),
     DesktopJobStatus.FAILED: frozenset(),
@@ -232,10 +232,12 @@ def create_desktop_job(
 ) -> DesktopAutomationJob:
     if job_type not in DesktopJobType.values:
         raise ValueError(f"Unsupported job_type '{job_type}'.")
-    payload = input_payload or {}
-    if not isinstance(payload, dict):
+    payload = dict(input_payload or {})
+    if not isinstance(input_payload or {}, dict):
         raise ValueError("input_payload must be a JSON object.")
     reject_sensitive_payload_keys(payload)
+    if job_type == DesktopJobType.FULL_SONG_LOOP:
+        payload.setdefault("require_lyrics_approval", True)
     return DesktopAutomationJob.objects.create(
         project=project,
         job_type=job_type,
@@ -750,3 +752,61 @@ def explicit_approve_desktop_job_track(
         "video_production_started": False,
         "imported_assets": imported_assets,
     }
+
+
+def approve_desktop_job_lyrics(
+    job: DesktopAutomationJob,
+    *,
+    actor: str = "",
+    notes: str = "",
+) -> DesktopAutomationJob:
+    """
+    Explicitly approve extracted lyrics & Gemini prompt for a FULL_SONG_LOOP job
+    paused at WAITING_FOR_HUMAN_FEEDBACK, queuing it to resume at OPEN_GEMINI.
+    """
+    clean_actor = (actor or "studio_operator").strip()[:150]
+    clean_notes = redact_sensitive_text(str(notes or "")).strip()
+
+    with transaction.atomic():
+        locked = DesktopAutomationJob.objects.select_for_update().get(pk=job.pk)
+        if locked.job_type != DesktopJobType.FULL_SONG_LOOP:
+            raise ValueError("Pre-Gemini lyrics approval only applies to FULL_SONG_LOOP jobs.")
+        if locked.status != DesktopJobStatus.WAITING_FOR_HUMAN_FEEDBACK:
+            raise ValueError(f"Cannot approve lyrics when job status is {locked.status}.")
+
+        payload = dict(locked.input_payload or {})
+        if payload.get("lyrics_approved") is True:
+            raise ValueError("Lyrics have already been approved for this job.")
+        if not (locked.retrieved_lyrics or "").strip() or not (locked.retrieved_prompt or "").strip():
+            raise ValueError("Both retrieved_lyrics and retrieved_prompt must be persisted before lyrics approval.")
+
+        validate_job_transition(locked, DesktopJobStatus.QUEUED)
+        now = timezone.now()
+        payload["lyrics_approved"] = True
+        payload["lyrics_approved_by"] = clean_actor
+        payload["lyrics_approved_at"] = now.isoformat()
+        if clean_notes:
+            payload["lyrics_approval_notes"] = clean_notes[:300]
+
+        locked.input_payload = payload
+        locked.status = DesktopJobStatus.QUEUED
+        locked.current_step = "lyrics_approved_queued_for_gemini"
+        logs = list(locked.action_log or [])
+        logs.append(
+            {
+                "timestamp": now.isoformat(),
+                "step": "lyrics_approved",
+                "message": f"Operator {clean_actor} explicitly approved lyrics; queued for Gemini music generation.",
+            }
+        )
+        locked.action_log = logs[-100:]
+        locked.save(
+            update_fields=[
+                "input_payload",
+                "status",
+                "current_step",
+                "action_log",
+                "updated_at",
+            ]
+        )
+        return locked
