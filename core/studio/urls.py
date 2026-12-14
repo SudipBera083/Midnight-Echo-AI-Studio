@@ -99,6 +99,11 @@ urlpatterns = [
         name="api-desktop-jobs-next",
     ),
     path(
+        "desktop-jobs/agent-status/",
+        views.desktop_agent_status,
+        name="api-desktop-agent-status",
+    ),
+    path(
         "desktop-jobs/<int:job_id>/heartbeat/",
         views.desktop_job_heartbeat,
         name="api-desktop-job-heartbeat",
@@ -112,6 +117,21 @@ urlpatterns = [
         "desktop-jobs/<int:job_id>/submit-feedback/",
         views.desktop_job_submit_feedback,
         name="api-desktop-job-feedback",
+    ),
+    path(
+        "desktop-jobs/<int:job_id>/audio-info/",
+        views.desktop_job_audio_info,
+        name="api-desktop-job-audio-info",
+    ),
+    path(
+        "desktop-jobs/<int:job_id>/audio-preview/",
+        views.desktop_job_audio_preview,
+        name="api-desktop-job-audio-preview",
+    ),
+    path(
+        "desktop-jobs/<int:job_id>/approve-track/",
+        views.desktop_job_approve_track,
+        name="api-desktop-job-approve-track",
     ),
     path("health/", views.system_health, name="api-health"),
     path("providers/health/", health_views.providers_health_summary, name="api-providers-health"),

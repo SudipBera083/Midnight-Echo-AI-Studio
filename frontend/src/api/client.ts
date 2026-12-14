@@ -14,6 +14,12 @@ import type {
   CommandCenterAssets,
   CommandCenterProjectItem,
   CommandCenterSummary,
+  DesktopAgentStatus,
+  DesktopAutomationJob,
+  DesktopJobApproveResponse,
+  DesktopJobAudioInfo,
+  DesktopJobFeedbackResponse,
+  DesktopJobType,
   GeminiImportedAssetRecord,
   GeminiPromptRecord,
   GeminiWorkspaceState,
@@ -498,5 +504,74 @@ export const studioApi = {
     request<GeminiImportedAssetRecord>(`/projects/${projectId}/gemini-workspace/import-asset/`, {
       method: 'POST',
       body: formData,
+    }),
+  getDesktopAgentStatus: () =>
+    request<DesktopAgentStatus>('/desktop-jobs/agent-status/'),
+  listProjectDesktopJobs: (projectId: number) =>
+    request<DesktopAutomationJob[]>(`/projects/${projectId}/desktop-jobs/`),
+  createDesktopJob: (
+    projectId: number,
+    payload: {
+      job_type?: DesktopJobType;
+      input_payload: Record<string, unknown>;
+      chatgpt_project_url?: string;
+      gemini_url?: string;
+    }
+  ) =>
+    request<DesktopAutomationJob>(`/projects/${projectId}/desktop-jobs/`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  resumeDesktopJobFromLogin: (jobId: number, projectId: number) =>
+    request<DesktopAutomationJob>(`/desktop-jobs/${jobId}/heartbeat/`, {
+      method: 'POST',
+      body: JSON.stringify({
+        project_id: projectId,
+        current_step: 'resumed_by_operator',
+        resume_from_login: true,
+      }),
+    }),
+  pauseDesktopJobForHuman: (
+    jobId: number,
+    payload: { project_id: number; status: 'WAITING_FOR_LOGIN' | 'WAITING_FOR_HUMAN_FEEDBACK'; reason?: string }
+  ) =>
+    request<DesktopAutomationJob>(`/desktop-jobs/${jobId}/pause-for-human/`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  submitDesktopJobFeedback: (
+    jobId: number,
+    payload: {
+      action: 'approve' | 'revise' | 'cancel';
+      project_id?: number;
+      feedback?: string;
+      target_areas?: string[];
+    }
+  ) =>
+    request<DesktopJobFeedbackResponse>(`/desktop-jobs/${jobId}/submit-feedback/`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  uploadDesktopJobFallbackAudio: (jobId: number, projectId: number, file: File) => {
+    const fd = new FormData();
+    fd.append('action', 'approve');
+    fd.append('project_id', String(projectId));
+    fd.append('file', file);
+    return request<DesktopJobFeedbackResponse>(`/desktop-jobs/${jobId}/submit-feedback/`, {
+      method: 'POST',
+      body: fd,
+    });
+  },
+  getDesktopJobAudioInfo: (jobId: number) =>
+    request<DesktopJobAudioInfo>(`/desktop-jobs/${jobId}/audio-info/`),
+  getDesktopJobAudioPreviewUrl: (jobId: number) =>
+    `${API_BASE}/desktop-jobs/${jobId}/audio-preview/`,
+  approveDesktopJobTrack: (
+    jobId: number,
+    payload: { approval_notes?: string; allow_force?: boolean } = {}
+  ) =>
+    request<DesktopJobApproveResponse>(`/desktop-jobs/${jobId}/approve-track/`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 };

@@ -16,6 +16,49 @@ from .logging_config import configure_logging
 from .recovery import reconcile_unfinished_jobs
 
 
+def build_chatgpt_prompt_from_job(backend_job: dict[str, Any]) -> str:
+    """Format a structured ChatGPT prompt for FULL_SONG_LOOP or CHATGPT_REVISION jobs."""
+    payload = backend_job.get("input_payload") or {}
+    job_type = str(backend_job.get("job_type") or "FULL_SONG_LOOP")
+    if job_type == "CHATGPT_REVISION":
+        targets = payload.get("target_areas") or []
+        target_str = ", ".join(str(t) for t in targets) if targets else "General"
+        feedback = str(payload.get("feedback") or "").strip()
+        prev_prompt = str(payload.get("previous_prompt") or "").strip()
+        prev_lyrics = str(backend_job.get("retrieved_lyrics") or "").strip()
+        parts = [
+            "Please revise the song/music prompt based on operator feedback.",
+            f"Target Areas: {target_str}",
+            f"Operator Feedback: {feedback}",
+        ]
+        if prev_prompt:
+            parts.append(f"Previous Gemini Prompt:\n{prev_prompt}")
+        if prev_lyrics:
+            parts.append(f"Existing Lyrics (preserve unless Lyrics is targeted):\n{prev_lyrics}")
+        return "\n\n".join(parts)
+
+    title = str(payload.get("song_title") or "").strip()
+    idea = str(payload.get("song_idea") or payload.get("feedback") or "").strip()
+    language = str(payload.get("language") or "").strip()
+    genre = str(payload.get("genre") or "").strip()
+    mood = str(payload.get("emotional_identity") or "").strip()
+    instructions = str(payload.get("creative_instructions") or "").strip()
+    lines = []
+    if title:
+        lines.append(f"Song Title: {title}")
+    if language:
+        lines.append(f"Language: {language}")
+    if genre:
+        lines.append(f"Genre: {genre}")
+    if mood:
+        lines.append(f"Emotional Identity: {mood}")
+    if idea:
+        lines.append(f"Song Idea / Concept: {idea}")
+    if instructions:
+        lines.append(f"Creative Instructions: {instructions}")
+    return "\n".join(lines) if lines else idea
+
+
 def run_agent_loop(*, max_cycles: int | None = None) -> None:
     cfg = AgentConfig.from_env()
     logger = configure_logging(cfg.log_dir)
@@ -51,8 +94,7 @@ def run_agent_loop(*, max_cycles: int | None = None) -> None:
 
         def _handle_chatgpt(backend_job, _local):
             url = backend_job.get("chatgpt_project_url") or cfg.chatgpt_project_url
-            payload = backend_job.get("input_payload") or {}
-            idea = str(payload.get("feedback") or payload.get("song_idea") or "")
+            idea = build_chatgpt_prompt_from_job(backend_job)
             return chatgpt.submit_and_extract(url, idea)
 
         def _handle_gemini(backend_job, local):
@@ -110,7 +152,8 @@ def run_agent_loop(*, max_cycles: int | None = None) -> None:
                 break
             cycles += 1
             try:
-                claimed = manager.claim_and_initialize()
+                browser_connected = browser.is_alive() if browser is not None else False
+                claimed = manager.claim_and_initialize(browser_connected=browser_connected)
                 if claimed:
                     manager.run_job(claimed["backend_job"])
                 else:

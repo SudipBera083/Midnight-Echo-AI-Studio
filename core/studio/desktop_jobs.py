@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+import mimetypes
 from typing import Any
+import wave
 
 from django.conf import settings
+from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection, transaction
 from django.utils import timezone
@@ -13,9 +16,13 @@ from .models import (
     DesktopAutomationJob,
     DesktopJobStatus,
     DesktopJobType,
+    LyricsVersion,
+    MusicGeneration,
+    PipelineState,
     ProductionProject,
 )
 from .security import redact_sensitive_text
+from .state_machine import transition_project
 
 FORBIDDEN_CREDENTIAL_KEYS: frozenset[str] = frozenset(
     {
@@ -56,6 +63,99 @@ ALLOWED_JOB_TRANSITIONS: dict[str, frozenset[str]] = {
     DesktopJobStatus.FAILED: frozenset(),
     DesktopJobStatus.CANCELLED: frozenset(),
 }
+
+
+ALLOWED_FEEDBACK_TARGETS: frozenset[str] = frozenset(
+    {
+        "Lyrics",
+        "Vocal performance",
+        "Melody",
+        "Arrangement",
+        "Instrumentation",
+        "Production quality",
+        "Overall emotional impact",
+    }
+)
+
+AGENT_STATUS_CACHE_KEY = "desktop_agent_status:latest"
+AGENT_ONLINE_TTL_SECONDS = 30
+
+
+def record_agent_status(
+    *,
+    agent_name: str,
+    browser_connected: bool | None = None,
+    current_job_id: int | None = None,
+    current_step: str = "",
+) -> dict[str, Any]:
+    """Record latest Windows Desktop Agent heartbeat and browser connection status in cache."""
+    now = timezone.now()
+    existing = cache.get(AGENT_STATUS_CACHE_KEY) or {}
+    clean_agent = redact_sensitive_text(str(agent_name or existing.get("agent_name") or "windows_desktop_agent")).strip()[:120]
+    if browser_connected is None:
+        resolved_browser = existing.get("browser_connected")
+    else:
+        resolved_browser = bool(browser_connected)
+
+    payload: dict[str, Any] = {
+        "agent_name": clean_agent,
+        "last_heartbeat": now.isoformat(),
+        "browser_connected": resolved_browser,
+        "browser_status": (
+            "connected"
+            if resolved_browser is True
+            else ("disconnected" if resolved_browser is False else "unknown")
+        ),
+        "current_job_id": current_job_id if current_job_id is not None else existing.get("current_job_id"),
+        "current_step": redact_sensitive_text(current_step).strip()[:120] if current_step else existing.get("current_step", ""),
+    }
+    cache.set(AGENT_STATUS_CACHE_KEY, payload, timeout=3600)
+    return payload
+
+
+def get_agent_status() -> dict[str, Any]:
+    """Return current Windows Desktop Agent online/offline and browser connection status."""
+    cached = cache.get(AGENT_STATUS_CACHE_KEY)
+    now = timezone.now()
+    latest_job = DesktopAutomationJob.objects.order_by("-heartbeat_at", "-updated_at").first()
+
+    last_hb_str = cached.get("last_heartbeat") if isinstance(cached, dict) else None
+    if not last_hb_str and latest_job and latest_job.heartbeat_at:
+        last_hb_str = latest_job.heartbeat_at.isoformat()
+
+    online = False
+    if last_hb_str:
+        try:
+            from datetime import datetime
+
+            hb_dt = datetime.fromisoformat(last_hb_str)
+            if hb_dt.tzinfo is None:
+                hb_dt = timezone.make_aware(hb_dt, timezone.get_current_timezone())
+            online = (now - hb_dt).total_seconds() <= AGENT_ONLINE_TTL_SECONDS
+        except (TypeError, ValueError):
+            online = False
+
+    browser_connected = cached.get("browser_connected") if isinstance(cached, dict) else None
+    browser_status = (
+        "connected"
+        if browser_connected is True
+        else ("disconnected" if browser_connected is False else "unknown")
+    )
+    if not online and browser_connected is None:
+        browser_status = "disconnected"
+
+    return {
+        "online": online,
+        "agent_name": (cached.get("agent_name") if isinstance(cached, dict) else None)
+        or (latest_job.claimed_by if latest_job and latest_job.claimed_by else "windows_desktop_agent"),
+        "browser_connected": bool(browser_connected) if online and browser_connected is not None else False,
+        "browser_status": browser_status if online else "disconnected",
+        "last_heartbeat": last_hb_str,
+        "current_job_id": (cached.get("current_job_id") if isinstance(cached, dict) else None)
+        or (latest_job.pk if latest_job and latest_job.status in (DesktopJobStatus.RUNNING, DesktopJobStatus.WAITING_FOR_LOGIN, DesktopJobStatus.WAITING_FOR_HUMAN_FEEDBACK) else None),
+        "current_step": (cached.get("current_step") if isinstance(cached, dict) else "")
+        or (latest_job.current_step if latest_job else ""),
+    }
 
 
 def reject_sensitive_payload_keys(obj: Any, path: str = "") -> None:
@@ -280,6 +380,7 @@ def submit_desktop_job_feedback(
     *,
     action: str,
     feedback: str = "",
+    target_areas: list[str] | None = None,
     uploaded_file: Any = None,
     actor: str = "",
 ) -> dict[str, Any]:
@@ -310,9 +411,26 @@ def submit_desktop_job_feedback(
         clean_fb = redact_sensitive_text(str(feedback or "")).strip()
         if not clean_fb:
             raise ValueError("Revision feedback text is required when action='revise'.")
+        clean_targets: list[str] = []
+        if isinstance(target_areas, list):
+            for area in target_areas:
+                area_str = str(area or "").strip()
+                if area_str in ALLOWED_FEEDBACK_TARGETS and area_str not in clean_targets:
+                    clean_targets.append(area_str)
+
         with transaction.atomic():
             locked = DesktopAutomationJob.objects.select_for_update().get(pk=job.pk)
             validate_job_transition(locked, DesktopJobStatus.COMPLETED)
+
+            # Prevent duplicate revision job execution for the same project/parent job
+            existing_active_rev = DesktopAutomationJob.objects.filter(
+                project=locked.project,
+                job_type=DesktopJobType.CHATGPT_REVISION,
+                status__in=[DesktopJobStatus.QUEUED, DesktopJobStatus.RUNNING],
+            ).exists()
+            if existing_active_rev:
+                raise ValueError("A revision job is already queued or running for this project.")
+
             now = timezone.now()
             locked.status = DesktopJobStatus.COMPLETED
             locked.current_step = "revision_requested"
@@ -327,6 +445,10 @@ def submit_desktop_job_feedback(
             locked.action_log = logs[-100:]
             locked.save()
 
+            orig_payload = locked.input_payload if isinstance(locked.input_payload, dict) else {}
+            original_prompt = str(orig_payload.get("original_prompt") or locked.retrieved_prompt or "")
+            rev_number = int(orig_payload.get("revision_number") or 0) + 1
+
             rev_job = DesktopAutomationJob.objects.create(
                 project=locked.project,
                 job_type=DesktopJobType.CHATGPT_REVISION,
@@ -334,8 +456,11 @@ def submit_desktop_job_feedback(
                 current_step="queued_revision",
                 input_payload={
                     "parent_job_id": locked.pk,
+                    "revision_number": rev_number,
                     "feedback": clean_fb,
+                    "target_areas": clean_targets,
                     "previous_prompt": locked.retrieved_prompt,
+                    "original_prompt": original_prompt,
                 },
                 chatgpt_project_url=locked.chatgpt_project_url,
                 gemini_url=locked.gemini_url,
@@ -393,3 +518,233 @@ def submit_desktop_job_feedback(
         locked.action_log = logs[-100:]
         locked.save()
         return {"job": locked, "revision_job": None, "imported_assets": imported_records}
+
+
+def inspect_desktop_job_audio(job: DesktopAutomationJob) -> dict[str, Any]:
+    """
+    Inspect the downloaded audio file for a DesktopAutomationJob without auto-approving.
+    Never claims audio generation succeeded unless an actual valid audio file exists on disk.
+    """
+    raw_path = (job.downloaded_file_path or "").strip()
+    if not raw_path:
+        return {
+            "exists": False,
+            "valid": False,
+            "filename": "",
+            "size_bytes": 0,
+            "mime_type": "",
+            "duration_seconds": 0.0,
+            "sample_rate": 0,
+            "channels": 0,
+            "validation_passed": False,
+            "error": "No downloaded audio file recorded for this job.",
+        }
+
+    try:
+        safe_path = validate_safe_audio_download_path(raw_path)
+    except ValueError as exc:
+        return {
+            "exists": False,
+            "valid": False,
+            "filename": Path(raw_path).name,
+            "size_bytes": 0,
+            "mime_type": "",
+            "duration_seconds": 0.0,
+            "sample_rate": 0,
+            "channels": 0,
+            "validation_passed": False,
+            "error": str(exc),
+        }
+
+    size_bytes = safe_path.stat().st_size
+    if size_bytes <= 0:
+        return {
+            "exists": True,
+            "valid": False,
+            "filename": safe_path.name,
+            "size_bytes": 0,
+            "mime_type": mimetypes.guess_type(safe_path.name)[0] or "application/octet-stream",
+            "duration_seconds": 0.0,
+            "sample_rate": 0,
+            "channels": 0,
+            "validation_passed": False,
+            "error": "Downloaded audio file is empty (0 bytes).",
+        }
+
+    mime_type = mimetypes.guess_type(safe_path.name)[0] or "audio/mpeg"
+    duration_seconds = 0.0
+    sample_rate = 0
+    channels = 0
+    valid_audio = False
+    parse_error = ""
+
+    if safe_path.suffix.lower() == ".wav":
+        try:
+            with wave.open(str(safe_path), "rb") as wf:
+                channels = wf.getnchannels()
+                sample_rate = wf.getframerate()
+                frames = wf.getnframes()
+                duration_seconds = round(frames / float(sample_rate), 2) if sample_rate > 0 else 0.0
+                valid_audio = frames > 0 and sample_rate > 0 and channels > 0
+                if not valid_audio:
+                    parse_error = "WAV file contains zero audio frames."
+        except (wave.Error, EOFError, OSError) as exc:
+            parse_error = f"Invalid WAV file: {exc}"
+    else:
+        # Non-WAV formats (.mp3, .flac, .ogg, .m4a, .aac)
+        valid_audio = size_bytes >= 128
+        if not valid_audio:
+            parse_error = "Audio file is too small to be a valid audio track."
+
+    # Check if already imported & validated via AudioValidation
+    imported_mg = None
+    if job.imported_asset_id:
+        imported_mg = (
+            MusicGeneration.objects.filter(
+                project=job.project,
+                generation_prompt__icontains=f"DesktopAutomationJob #{job.pk}",
+            )
+            .order_by("-created_at")
+            .first()
+        )
+    latest_val = imported_mg.validations.first() if imported_mg else None
+    if imported_mg and imported_mg.duration_seconds > 0 and duration_seconds == 0.0:
+        duration_seconds = round(float(imported_mg.duration_seconds), 2)
+    if imported_mg and imported_mg.sample_rate > 0 and sample_rate == 0:
+        sample_rate = int(imported_mg.sample_rate)
+    if imported_mg and imported_mg.channels > 0 and channels == 0:
+        channels = int(imported_mg.channels)
+
+    validation_passed = bool(latest_val.passed) if latest_val else valid_audio
+
+    return {
+        "exists": True,
+        "valid": valid_audio,
+        "filename": safe_path.name,
+        "size_bytes": size_bytes,
+        "mime_type": mime_type,
+        "duration_seconds": duration_seconds,
+        "sample_rate": sample_rate,
+        "channels": channels,
+        "validation_passed": validation_passed,
+        "validation_score": float(latest_val.overall_score) if latest_val else None,
+        "validation_warnings": list(latest_val.warnings or []) if latest_val else [],
+        "validation_errors": list(latest_val.critical_errors or []) if latest_val else ([] if valid_audio else [parse_error]),
+        "imported_music_generation_id": imported_mg.pk if imported_mg else None,
+        "is_approved": bool(imported_mg.is_approved) if imported_mg else False,
+        "error": parse_error,
+    }
+
+
+def explicit_approve_desktop_job_track(
+    job: DesktopAutomationJob,
+    *,
+    actor: str = "",
+    approval_notes: str = "",
+    uploaded_file: Any = None,
+    allow_force: bool = False,
+) -> dict[str, Any]:
+    """
+    Explicitly approve and register the downloaded audio & lyrics from a DesktopAutomationJob.
+    - Reuses import_gemini_asset via submit_desktop_job_feedback(action='approve').
+    - Preserves all existing project records (never un-approves prior tracks/lyrics).
+    - Prepares the project for downstream video production without starting video generation.
+    """
+    clean_actor = (actor or "studio_operator").strip()[:150]
+    clean_notes = redact_sensitive_text(str(approval_notes or "")).strip()
+
+    if job.status in (DesktopJobStatus.WAITING_FOR_HUMAN_FEEDBACK, DesktopJobStatus.RUNNING):
+        res = submit_desktop_job_feedback(
+            job,
+            action="approve",
+            uploaded_file=uploaded_file,
+            actor=clean_actor,
+        )
+        locked_job = res["job"]
+        imported_assets = res["imported_assets"]
+    elif job.status == DesktopJobStatus.COMPLETED and job.imported_asset_id:
+        locked_job = job
+        imported_assets = []
+    else:
+        raise ValueError(f"Cannot explicitly approve track when job status is {job.status}.")
+
+    audio_rec = next((a for a in imported_assets if a.get("asset_type") == "audio"), None)
+    lyrics_rec = next((a for a in imported_assets if a.get("asset_type") == "lyrics"), None)
+
+    mg = None
+    if audio_rec and audio_rec.get("object_id"):
+        mg = MusicGeneration.objects.filter(pk=audio_rec["object_id"], project=locked_job.project).first()
+    if mg is None:
+        mg = (
+            MusicGeneration.objects.filter(
+                project=locked_job.project,
+                generation_prompt__icontains=f"DesktopAutomationJob #{locked_job.pk}",
+            )
+            .order_by("-created_at")
+            .first()
+        )
+    if mg is None:
+        raise ValueError("Imported MusicGeneration record could not be located for explicit approval.")
+
+    latest_val = mg.validations.first()
+    if (not latest_val or not latest_val.passed) and not allow_force:
+        raise ValueError("AudioValidation must pass before explicitly approving this track.")
+
+    now = timezone.now()
+    with transaction.atomic():
+        mg.is_approved = True
+        mg.is_selected = True
+        mg.force_approved = bool(allow_force and not (latest_val and latest_val.passed))
+        mg.approved_by = clean_actor
+        mg.approved_at = now
+        mg.approval_notes = clean_notes or f"Explicitly approved in Command Center (Job #{locked_job.pk})."
+        mg.save(
+            update_fields=[
+                "is_approved",
+                "is_selected",
+                "force_approved",
+                "approved_by",
+                "approved_at",
+                "approval_notes",
+                "updated_at",
+            ]
+        )
+
+        lv = None
+        if lyrics_rec and lyrics_rec.get("object_id"):
+            lv = LyricsVersion.objects.filter(pk=lyrics_rec["object_id"], project=locked_job.project).first()
+        elif mg.lyrics_version_id:
+            cand_lv = mg.lyrics_version
+            if not (cand_lv.structured_sections or {}).get("is_placeholder"):
+                lv = cand_lv
+
+        if lv is not None:
+            lv.is_approved = True
+            lv.save(update_fields=["is_approved", "updated_at"])
+
+        if locked_job.project.current_state == PipelineState.AUDIO_VALIDATION and not mg.force_approved:
+            transition_project(locked_job.project, PipelineState.VIDEO_STORYBOARD)
+
+        logs = list(locked_job.action_log or [])
+        logs.append(
+            {
+                "timestamp": now.isoformat(),
+                "step": "explicitly_approved",
+                "message": f"Operator {clean_actor} explicitly approved MusicGeneration #{mg.pk}"
+                + (f" and LyricsVersion #{lv.pk}" if lv else "")
+                + ". Ready for downstream video production.",
+            }
+        )
+        locked_job.action_log = logs[-100:]
+        locked_job.current_step = "explicitly_approved"
+        locked_job.save(update_fields=["action_log", "current_step", "updated_at"])
+
+    return {
+        "job": locked_job,
+        "music_generation_id": mg.pk,
+        "lyrics_version_id": lv.pk if lv else None,
+        "validation_passed": bool(latest_val and latest_val.passed),
+        "ready_for_video_production": True,
+        "video_production_started": False,
+        "imported_assets": imported_assets,
+    }

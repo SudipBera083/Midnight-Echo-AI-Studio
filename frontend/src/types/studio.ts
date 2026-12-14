@@ -878,3 +878,93 @@ export interface MonitoringReliability {
     timeout_threshold_seconds: number;
   }[];
 }
+
+export type DesktopJobType =
+  | 'FULL_SONG_LOOP'
+  | 'CHATGPT_CONCEPT_LYRICS'
+  | 'GEMINI_AUDIO'
+  | 'CHATGPT_REVISION';
+
+export type DesktopJobStatus =
+  | 'QUEUED'
+  | 'RUNNING'
+  | 'WAITING_FOR_LOGIN'
+  | 'WAITING_FOR_HUMAN_FEEDBACK'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'CANCELLED';
+
+export interface DesktopJobActionLogEntry {
+  timestamp: string;
+  step: string;
+  message: string;
+}
+
+export interface DesktopAutomationJob {
+  id: number;
+  job_uuid: string;
+  project: number;
+  job_type: DesktopJobType;
+  status: DesktopJobStatus;
+  current_step: string;
+  input_payload: Record<string, unknown>;
+  chatgpt_project_url: string;
+  gemini_url: string;
+  retrieved_lyrics: string;
+  retrieved_prompt: string;
+  downloaded_file_path: string;
+  imported_asset_id: string;
+  attempt_count: number;
+  error_message: string;
+  action_log: DesktopJobActionLogEntry[];
+  screenshot_paths: string[];
+  claimed_by: string;
+  heartbeat_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DesktopAgentStatus {
+  online: boolean;
+  agent_name: string;
+  browser_connected: boolean;
+  browser_status: 'connected' | 'disconnected' | 'unknown';
+  last_heartbeat: string | null;
+  current_job_id: number | null;
+  current_step: string;
+  active_job: DesktopAutomationJob | null;
+}
+
+export interface DesktopJobAudioInfo {
+  exists: boolean;
+  valid: boolean;
+  filename: string;
+  size_bytes: number;
+  mime_type: string;
+  duration_seconds: number;
+  sample_rate: number;
+  channels: number;
+  validation_passed: boolean;
+  validation_score?: number | null;
+  validation_warnings?: string[];
+  validation_errors?: string[];
+  imported_music_generation_id?: number | null;
+  is_approved?: boolean;
+  error: string;
+}
+
+export interface DesktopJobFeedbackResponse {
+  job: DesktopAutomationJob;
+  revision_job: DesktopAutomationJob | null;
+  imported_assets: Record<string, unknown>[];
+}
+
+export interface DesktopJobApproveResponse {
+  job: DesktopAutomationJob;
+  music_generation_id: number;
+  lyrics_version_id: number | null;
+  validation_passed: boolean;
+  ready_for_video_production: boolean;
+  video_production_started: boolean;
+  imported_assets: Record<string, unknown>[];
+}

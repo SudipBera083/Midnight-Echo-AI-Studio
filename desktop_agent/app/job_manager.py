@@ -90,8 +90,8 @@ class JobManager:
         """Phase E.2 simulated step handler (no real browser interaction)."""
         return {"simulated": True, "step": str(step), "job_id": backend_job["id"]}
 
-    def claim_and_initialize(self) -> dict[str, Any] | None:
-        backend_job = self.api_client.claim_next_job()
+    def claim_and_initialize(self, *, browser_connected: bool | None = None) -> dict[str, Any] | None:
+        backend_job = self.api_client.claim_next_job(browser_connected=browser_connected)
         if not backend_job:
             return None
         job_uuid = str(backend_job["job_uuid"])

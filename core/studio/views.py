@@ -4291,14 +4291,25 @@ def project_desktop_jobs(request, project_id: int):
 @permission_classes([permissions.IsAuthenticated, IsStudioOperator])
 def claim_next_desktop_job_view(request):
     """Atomically claim the next QUEUED DesktopAutomationJob."""
-    from .desktop_jobs import claim_next_desktop_job
+    from .desktop_jobs import claim_next_desktop_job, record_agent_status
 
     agent_name = str(
         request.query_params.get("agent_name")
         or getattr(getattr(request, "user", None), "username", "")
         or "windows_desktop_agent"
     )
+    raw_bc = request.query_params.get("browser_connected")
+    browser_connected: bool | None = None
+    if raw_bc is not None:
+        browser_connected = str(raw_bc).strip().lower() in ("1", "true", "yes")
+
     job = claim_next_desktop_job(agent_name=agent_name)
+    record_agent_status(
+        agent_name=agent_name,
+        browser_connected=browser_connected,
+        current_job_id=job.pk if job else None,
+        current_step=job.current_step if job else "idle",
+    )
     if job is None:
         return Response({"job": None}, status=status.HTTP_200_OK)
     return Response({"job": DesktopAutomationJobSerializer(job).data}, status=status.HTTP_200_OK)
@@ -4308,7 +4319,7 @@ def claim_next_desktop_job_view(request):
 @permission_classes([permissions.IsAuthenticated, IsStudioOperator])
 def desktop_job_heartbeat(request, job_id: int):
     """Update progress, current step, and sanitized action logs for a running DesktopAutomationJob."""
-    from .desktop_jobs import update_desktop_job_heartbeat
+    from .desktop_jobs import record_agent_status, update_desktop_job_heartbeat
     from .models import DesktopAutomationJob
 
     job = DesktopAutomationJob.objects.select_related("project").filter(pk=job_id).first()
@@ -4331,6 +4342,13 @@ def desktop_job_heartbeat(request, job_id: int):
             downloaded_file_path=data.get("downloaded_file_path"),
             resume_from_login=bool(data.get("resume_from_login", False)),
         )
+        raw_bc = data.get("browser_connected")
+        record_agent_status(
+            agent_name=updated.claimed_by or "windows_desktop_agent",
+            browser_connected=bool(raw_bc) if raw_bc is not None else None,
+            current_job_id=updated.pk,
+            current_step=updated.current_step,
+        )
         return Response(DesktopAutomationJobSerializer(updated).data, status=status.HTTP_200_OK)
     except ValueError as exc:
         return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
@@ -4340,7 +4358,7 @@ def desktop_job_heartbeat(request, job_id: int):
 @permission_classes([permissions.IsAuthenticated, IsStudioOperator])
 def desktop_job_pause_for_human(request, job_id: int):
     """Pause a DesktopAutomationJob for WAITING_FOR_LOGIN or WAITING_FOR_HUMAN_FEEDBACK."""
-    from .desktop_jobs import pause_desktop_job_for_human
+    from .desktop_jobs import pause_desktop_job_for_human, record_agent_status
     from .models import DesktopAutomationJob
 
     job = DesktopAutomationJob.objects.select_related("project").filter(pk=job_id).first()
@@ -4360,6 +4378,13 @@ def desktop_job_pause_for_human(request, job_id: int):
             downloaded_file_path=data.get("downloaded_file_path"),
             retrieved_lyrics=data.get("retrieved_lyrics"),
             retrieved_prompt=data.get("retrieved_prompt"),
+        )
+        raw_bc = data.get("browser_connected")
+        record_agent_status(
+            agent_name=updated.claimed_by or "windows_desktop_agent",
+            browser_connected=bool(raw_bc) if raw_bc is not None else None,
+            current_job_id=updated.pk,
+            current_step=updated.current_step,
         )
         return Response(DesktopAutomationJobSerializer(updated).data, status=status.HTTP_200_OK)
     except ValueError as exc:
@@ -4391,11 +4416,14 @@ def desktop_job_submit_feedback(request, job_id: int):
 
     uploaded_file = request.FILES.get("file") if hasattr(request, "FILES") else None
     actor = getattr(getattr(request, "user", None), "username", "") or "studio_operator"
+    raw_targets = data.get("target_areas")
+    target_areas = raw_targets if isinstance(raw_targets, list) else None
     try:
         res = submit_desktop_job_feedback(
             job,
             action=str(data.get("action") or ""),
             feedback=str(data.get("feedback") or ""),
+            target_areas=target_areas,
             uploaded_file=uploaded_file,
             actor=actor,
         )
@@ -4405,6 +4433,94 @@ def desktop_job_submit_feedback(request, job_id: int):
                 "revision_job": DesktopAutomationJobSerializer(res["revision_job"]).data
                 if res["revision_job"]
                 else None,
+                "imported_assets": res["imported_assets"],
+            },
+            status=status.HTTP_200_OK,
+        )
+    except ValueError as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def desktop_agent_status(request):
+    """Return Windows Desktop Agent online/offline status, browser connection state, and active job."""
+    from .desktop_jobs import get_agent_status
+    from .models import DesktopAutomationJob
+
+    info = get_agent_status()
+    active_job_data = None
+    if info.get("current_job_id"):
+        active_job = DesktopAutomationJob.objects.filter(pk=info["current_job_id"]).first()
+        if active_job:
+            active_job_data = DesktopAutomationJobSerializer(active_job).data
+    info["active_job"] = active_job_data
+    return Response(info, status=status.HTTP_200_OK)
+
+
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def desktop_job_audio_info(request, job_id: int):
+    """Inspect downloaded audio file details and validation status for a DesktopAutomationJob."""
+    from .desktop_jobs import inspect_desktop_job_audio
+    from .models import DesktopAutomationJob
+
+    job = DesktopAutomationJob.objects.select_related("project").filter(pk=job_id).first()
+    if not job:
+        return Response({"detail": "DesktopAutomationJob not found."}, status=status.HTTP_404_NOT_FOUND)
+    return Response(inspect_desktop_job_audio(job), status=status.HTTP_200_OK)
+
+
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def desktop_job_audio_preview(request, job_id: int):
+    """Stream the downloaded audio file for a DesktopAutomationJob for operator review."""
+    import mimetypes
+    from django.http import FileResponse
+    from .desktop_jobs import validate_safe_audio_download_path
+    from .models import DesktopAutomationJob
+
+    job = DesktopAutomationJob.objects.filter(pk=job_id).first()
+    if not job:
+        return Response({"detail": "DesktopAutomationJob not found."}, status=status.HTTP_404_NOT_FOUND)
+    try:
+        safe_path = validate_safe_audio_download_path(job.downloaded_file_path)
+    except ValueError as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_404_NOT_FOUND)
+    mime_type = mimetypes.guess_type(safe_path.name)[0] or "audio/mpeg"
+    return FileResponse(open(safe_path, "rb"), content_type=mime_type, filename=safe_path.name)
+
+
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def desktop_job_approve_track(request, job_id: int):
+    """Explicitly approve and register the downloaded audio & lyrics for downstream video production."""
+    from .desktop_jobs import explicit_approve_desktop_job_track
+    from .models import DesktopAutomationJob
+
+    job = DesktopAutomationJob.objects.select_related("project").filter(pk=job_id).first()
+    if not job:
+        return Response({"detail": "DesktopAutomationJob not found."}, status=status.HTTP_404_NOT_FOUND)
+
+    data = request.data if isinstance(request.data, dict) else {}
+    uploaded_file = request.FILES.get("file") if hasattr(request, "FILES") else None
+    actor = getattr(getattr(request, "user", None), "username", "") or "studio_operator"
+    try:
+        res = explicit_approve_desktop_job_track(
+            job,
+            actor=actor,
+            approval_notes=str(data.get("approval_notes") or ""),
+            uploaded_file=uploaded_file,
+            allow_force=bool(data.get("allow_force", False)),
+        )
+        return Response(
+            {
+                "job": DesktopAutomationJobSerializer(res["job"]).data,
+                "music_generation_id": res["music_generation_id"],
+                "lyrics_version_id": res["lyrics_version_id"],
+                "validation_passed": res["validation_passed"],
+                "ready_for_video_production": res["ready_for_video_production"],
+                "video_production_started": res["video_production_started"],
                 "imported_assets": res["imported_assets"],
             },
             status=status.HTTP_200_OK,

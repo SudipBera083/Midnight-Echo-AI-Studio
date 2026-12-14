@@ -76,8 +76,11 @@ class BackendAPIClient:
             raise BackendAPIError(f"HTTP {resp.status_code} on {path}: {detail}")
         return resp.json()
 
-    def claim_next_job(self) -> dict[str, Any] | None:
-        data = self._request("GET", f"/desktop-jobs/next/?agent_name={self.agent_name}")
+    def claim_next_job(self, *, browser_connected: bool | None = None) -> dict[str, Any] | None:
+        qs = f"agent_name={self.agent_name}"
+        if browser_connected is not None:
+            qs += f"&browser_connected={'true' if browser_connected else 'false'}"
+        data = self._request("GET", f"/desktop-jobs/next/?{qs}")
         if isinstance(data, dict):
             return data.get("job")
         return None
@@ -93,8 +96,11 @@ class BackendAPIClient:
         retrieved_prompt: str | None = None,
         downloaded_file_path: str | None = None,
         resume_from_login: bool = False,
+        browser_connected: bool | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {}
+        if browser_connected is not None:
+            payload["browser_connected"] = bool(browser_connected)
         if current_step:
             payload["current_step"] = current_step
         if action_log:

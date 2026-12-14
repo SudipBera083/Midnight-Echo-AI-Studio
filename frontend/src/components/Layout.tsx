@@ -24,6 +24,7 @@ import {
 
 const NAV_ITEMS = [
   { to: '/', label: 'Overview', icon: LayoutDashboard },
+  { to: '/command-center', label: 'Command Center', icon: Sparkles },
   { to: '/research', label: 'Research', icon: Search },
   { to: '/ideas', label: 'Song Ideas', icon: Lightbulb },
   { to: '/lyrics', label: 'Lyrics Studio', icon: FileText },

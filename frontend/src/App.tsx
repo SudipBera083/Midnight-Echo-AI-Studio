@@ -2,6 +2,7 @@ import { BrowserRouter, Route, Routes } from 'react-router-dom';
 import { Layout } from './components/Layout';
 import { AgentMonitorPage } from './pages/AgentMonitorPage';
 import { AudioValidationPage } from './pages/AudioValidationPage';
+import { AutonomousCommandCenterPage } from './pages/AutonomousCommandCenterPage';
 import { LyricsStudioPage } from './pages/LyricsStudioPage';
 import { MonitoringPage } from './pages/MonitoringPage';
 import { MusicProductionPage } from './pages/MusicProductionPage';
@@ -23,6 +24,7 @@ export function App() {
       <Layout>
         <Routes>
           <Route path="/" element={<OverviewPage />} />
+          <Route path="/command-center" element={<AutonomousCommandCenterPage />} />
           <Route path="/research" element={<ResearchPage />} />
           <Route path="/ideas" element={<SongIdeasPage />} />
           <Route path="/lyrics" element={<LyricsStudioPage />} />
