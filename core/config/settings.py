@@ -285,6 +285,10 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'studio.run_system_monitoring',
         'schedule': float(os.getenv('SYSTEM_MONITORING_INTERVAL_SECONDS', '120')),
     },
+    'periodic-publishing-reconcile': {
+        'task': 'studio.publish_reconcile',
+        'schedule': float(os.getenv('PUBLISHING_RECONCILE_INTERVAL_SECONDS', '300')),
+    },
 }
 
 PROVIDER_HEALTH_TIMEOUT_SECONDS = int(os.getenv('PROVIDER_HEALTH_TIMEOUT_SECONDS', '5'))
@@ -353,6 +357,15 @@ YOUTUBE_OAUTH_REDIRECT_URI = os.getenv(
     'http://127.0.0.1:8000/api/v1/youtube/oauth-callback/',
 )
 YOUTUBE_TOKEN_ENCRYPTION_KEY = os.getenv('YOUTUBE_TOKEN_ENCRYPTION_KEY', '')
+YOUTUBE_TOKEN_ENCRYPTION_KEYS = os.getenv('YOUTUBE_TOKEN_ENCRYPTION_KEYS', '')
+REQUIRE_DEDICATED_YOUTUBE_ENCRYPTION_KEY = os.getenv(
+    'REQUIRE_DEDICATED_YOUTUBE_ENCRYPTION_KEY', 'True'
+).lower() in ('1', 'true', 'yes')
+YOUTUBE_PUBLISHING_ENABLED = False
+YOUTUBE_UPLOAD_PROVIDER = os.getenv('YOUTUBE_UPLOAD_PROVIDER', 'simulation')
+YOUTUBE_UPLOAD_CHUNK_SIZE_BYTES = int(os.getenv('YOUTUBE_UPLOAD_CHUNK_SIZE_BYTES', str(5 * 1024 * 1024)))
+YOUTUBE_UPLOAD_MAX_RETRIES = int(os.getenv('YOUTUBE_UPLOAD_MAX_RETRIES', '3'))
+YOUTUBE_UPLOAD_STALE_SECONDS = int(os.getenv('YOUTUBE_UPLOAD_STALE_SECONDS', '300'))
 
 LOGGING = {
     'version': 1,
