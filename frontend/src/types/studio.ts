@@ -580,6 +580,9 @@ export interface CommandCenterSummary {
     thumbnails_generated: number;
     scheduled_uploads: number;
     published_videos: number;
+    approved_releases?: number;
+    pending_release_approvals?: number;
+    failed_blocked_jobs?: number;
   };
   publishing: {
     draft_videos: number;
@@ -654,6 +657,13 @@ export interface CommandCenterApprovals {
   seo_awaiting_approval: { id: number; project_id: number; project_title: string; youtube_title: string }[];
   publishing_awaiting_approval: { id: number; project_id: number; project_title: string; visibility: string }[];
   projects_waiting_for_user: { id: number; title: string; previous_state: string; reason: string }[];
+  releases_awaiting_approval?: {
+    id: number;
+    project_id: number;
+    project_title: string;
+    readiness_score: number;
+    youtube_title: string;
+  }[];
 }
 
 export interface CommandCenterAssets {
@@ -959,6 +969,278 @@ export interface DesktopJobFeedbackResponse {
   imported_assets: Record<string, unknown>[];
 }
 
+export type ReleasePackageStatus =
+  | 'draft'
+  | 'ready_for_review'
+  | 'approved'
+  | 'publish_authorized'
+  | 'uploading'
+  | 'published'
+  | 'publication_unknown';
+
+export interface PublicationEvidence {
+  effective_status: ReleasePackageStatus;
+  display_label: string;
+  verified_externally: boolean;
+  youtube_video_id: string;
+  youtube_url: string;
+  published_at: string | null;
+  publishing_job_id: number | null;
+  authorized_by: string;
+  authorized_at: string | null;
+}
+
+export interface ReleaseChecklistItem {
+  key: string;
+  label: string;
+  passed: boolean;
+  weight: number;
+}
+
+export interface ReleaseTitleOption {
+  title: string;
+  angle: string;
+  score: number;
+  recommended: boolean;
+}
+
+export interface ReleaseThumbnailConcept {
+  concept_name: string;
+  overlay_text: string;
+  prompt: string;
+  recommended: boolean;
+}
+
+export interface ReleaseVersionItem {
+  id: number;
+  release_package: number;
+  version_number: number;
+  source: string;
+  snapshot: Record<string, unknown>;
+  created_by: string;
+  change_note: string;
+  created_at: string;
+}
+
+export interface ReleaseAuditLogItem {
+  id: number;
+  release_package: number;
+  action: string;
+  actor: string;
+  details: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface ReleaseThumbnailItem {
+  id: number;
+  version_number: number;
+  concept_name: string;
+  overlay_text: string;
+  width: number;
+  height: number;
+  aspect_ratio: string;
+  file_size_bytes: number;
+  validation_passed: boolean;
+  validation_notes: string;
+  is_selected?: boolean;
+  media_url: string;
+}
+
+export interface YouTubeReleasePackage {
+  id: number;
+  project: number;
+  music_generation: number | null;
+  audio_validation: number | null;
+  storyboard: number | null;
+  video_generation: number | null;
+  video_master_path: string;
+  video_master_label: string;
+  video_master_metrics: Record<string, unknown>;
+  selected_thumbnail: number | null;
+  status: ReleasePackageStatus;
+  version_number: number;
+  youtube_title: string;
+  title_options: ReleaseTitleOption[];
+  description: string;
+  tags: string[];
+  hashtags: string[];
+  pinned_comment: string;
+  community_post: string;
+  shorts_title: string;
+  shorts_description: string;
+  thumbnail_concepts: ReleaseThumbnailConcept[];
+  thumbnail_prompt: string;
+  ai_disclosure_required: boolean;
+  ai_disclosure_confirmed: boolean;
+  ai_disclosure_text: string;
+  ai_disclosure_confirmed_by: string;
+  ai_disclosure_confirmed_at: string | null;
+  readiness_score: number;
+  checklist: ReleaseChecklistItem[];
+  missing_requirements: string[];
+  approved_by: string;
+  approved_at: string | null;
+  approval_notes: string;
+  published_authorized_by: string;
+  published_authorized_at: string | null;
+  publication_evidence?: PublicationEvidence;
+  versions: ReleaseVersionItem[];
+  audit_logs: ReleaseAuditLogItem[];
+  audio_master: {
+    id: number;
+    version_number: number;
+    duration_seconds: number;
+    is_approved: boolean;
+    file_path: string;
+    validation_id: number | null;
+    validation_passed: boolean;
+  } | null;
+  selected_thumbnail_detail: ReleaseThumbnailItem | null;
+  available_thumbnails: ReleaseThumbnailItem[];
+  project_summary: {
+    id: number;
+    title: string;
+    language: string;
+    target_genre: string;
+    current_state: string;
+  };
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MediaLibraryItem {
+  asset_key: string;
+  id: number;
+  project_id: number;
+  project_title: string;
+  asset_type: 'audio' | 'video';
+  title: string;
+  version_label: string;
+  version_number: number | string;
+  duration_seconds: number;
+  file_size_bytes: number;
+  resolution?: string;
+  video_codec?: string;
+  audio_codec?: string;
+  fps?: string;
+  created_at: string;
+  validation_status: 'PASSED' | 'FAILED' | 'PENDING';
+  validation_score?: number | null;
+  is_approved: boolean;
+  is_selected: boolean;
+  file_available: boolean;
+  stream_url: string;
+  download_url: string;
+}
+
+export interface ProjectWorkspaceMusicItem {
+  id: number;
+  version_number: number;
+  title: string;
+  duration_seconds: number;
+  is_approved: boolean;
+  file_size_bytes: number;
+  file_available: boolean;
+  validation_id: number | null;
+  validation_passed: boolean;
+  validation_score: number | null;
+  stream_url: string;
+  download_url: string;
+}
+
+export interface ProjectWorkspaceVideoMaster {
+  variant: string;
+  label: string;
+  version_label: string;
+  file_size_bytes: number;
+  duration_seconds: number;
+  resolution: string;
+  video_codec: string;
+  audio_codec: string;
+  fps: string;
+  is_active: boolean;
+  file_available: boolean;
+  stream_url: string;
+  download_url: string;
+}
+
+export interface AudioWaveformData {
+  generation_id: number;
+  duration_seconds: number;
+  bins: number;
+  peaks: number[];
+  cached?: boolean;
+}
+
+export interface ProjectWorkspaceScene {
+  id: number;
+  scene_number: number;
+  scene_title: string;
+  start_time_seconds: number;
+  end_time_seconds: number;
+  narrative_purpose: string;
+  emotional_intensity: string;
+  camera_movement: string;
+  visual_description: string;
+  preview_source: 'storyboard' | 'none';
+}
+
+export interface ProjectWorkspaceDetail {
+  project_id: number;
+  title: string;
+  creative: {
+    research_summary: string;
+    creative_brief?: string;
+    language?: string;
+    target_genre?: string;
+    lyrics_versions: {
+      id: number;
+      version_number: number;
+      language: string;
+      is_approved: boolean;
+      content?: string;
+      created_at: string;
+    }[];
+    lyrics_approved: boolean;
+  };
+  music: {
+    generations: ProjectWorkspaceMusicItem[];
+  };
+  video: {
+    storyboard_id: number | null;
+    storyboard_approved: boolean;
+    scene_count: number;
+    scenes?: ProjectWorkspaceScene[];
+    masters: ProjectWorkspaceVideoMaster[];
+  };
+  release: {
+    id: number;
+    status: ReleasePackageStatus;
+    publication_evidence?: PublicationEvidence;
+    version_number: number;
+    youtube_title: string;
+    description?: string;
+    tags?: string[];
+    hashtags?: string[];
+    pinned_comment?: string;
+    ai_disclosure_required?: boolean;
+    ai_disclosure_confirmed: boolean;
+    ai_disclosure_text?: string;
+    readiness_score: number;
+    missing_requirements: string[];
+    approved_by: string;
+    approved_at: string | null;
+    published_authorized_by: string;
+    thumbnail: {
+      id: number;
+      width: number;
+      height: number;
+      validation_passed: boolean;
+      media_url: string;
+    } | null;
+  } | null;
+}
+
 export interface DesktopJobApproveResponse {
   job: DesktopAutomationJob;
   music_generation_id: number;
@@ -967,4 +1249,210 @@ export interface DesktopJobApproveResponse {
   ready_for_video_production: boolean;
   video_production_started: boolean;
   imported_assets: Record<string, unknown>[];
+}
+
+export interface YouTubeChannelConnectionItem {
+  id: number;
+  owner: number;
+  channel_id: string;
+  channel_title: string;
+  channel_handle: string;
+  status: 'connected' | 'expired' | 'revoked' | 'disconnected';
+  scopes: string[];
+  token_expires_at: string | null;
+  token_expired: boolean;
+  has_refresh_token: boolean;
+  encryption_key_version: number;
+  last_verified_at: string | null;
+  disconnected_at: string | null;
+  revoked_at: string | null;
+  connected_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface YouTubeChannelsResponse {
+  channels: YouTubeChannelConnectionItem[];
+  oauth_configured: boolean;
+  required_scopes: string[];
+  publishing_enabled: boolean;
+}
+
+export type PublishingLifecycleStatus =
+  | 'PENDING_CONFIRMATION'
+  | 'QUEUED'
+  | 'UPLOADING'
+  | 'UPLOAD_PAUSED'
+  | 'PROCESSING'
+  | 'PUBLICATION_SCHEDULED'
+  | 'PUBLISHED'
+  | 'simulated_complete'
+  | 'FAILED'
+  | 'CANCELLED'
+  | 'PUBLICATION_UNKNOWN';
+
+export interface PublishingJobEventItem {
+  id: number;
+  event_type: string;
+  previous_status: string;
+  new_status: string;
+  actor: string;
+  details: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface PublishingMonitorJob {
+  id: number;
+  project: number;
+  project_name: string;
+  release_package: number | null;
+  release_title?: string;
+  release_version: number | null;
+  channel_connection: number | null;
+  channel_name: string;
+  channel_status: string;
+  publishing_status: PublishingLifecycleStatus;
+  effective_status?: string;
+  display_label?: string;
+  verified_externally?: boolean;
+  current_stage: string;
+  is_simulated: boolean;
+  provider_mode: string;
+  upload_progress: number;
+  bytes_uploaded: number;
+  total_bytes: number;
+  chunk_size_bytes: number;
+  last_confirmed_offset: number;
+  retry_count: number;
+  error_classification: string;
+  last_error: string;
+  visibility: string;
+  scheduled_for: string | null;
+  publication_timezone?: string;
+  actual_published_at: string | null;
+  simulation_completed_at?: string | null;
+  external_video_id: string;
+  final_confirmation_operator?: string;
+  final_confirmed_at?: string | null;
+  confirmation_note?: string;
+  confirmation_snapshot?: Record<string, unknown>;
+  idempotency_key?: string;
+  reconciled_at: string | null;
+  created_at: string;
+  updated_at: string;
+  events: PublishingJobEventItem[];
+}
+
+export interface ConsoleVideoMasterOption {
+  path: string;
+  label: string;
+  metrics: Record<string, unknown>;
+  size_bytes: number;
+  exists: boolean;
+  stream_url: string;
+  video_generation_id: number | null;
+}
+
+export interface ConsoleThumbnailOption {
+  id: number;
+  file_path: string;
+  width: number;
+  height: number;
+  validation_passed: boolean;
+  is_selected: boolean;
+  media_url: string;
+}
+
+export interface ConsoleReleaseOption {
+  id: number;
+  project_id: number;
+  project_title: string;
+  language: string;
+  target_genre: string;
+  youtube_title: string;
+  description: string;
+  tags: string[];
+  hashtags: string[];
+  pinned_comment: string;
+  version_number: number;
+  status: string;
+  approved_by: string;
+  approved_at: string | null;
+  published_authorized_by: string;
+  published_authorized_at: string | null;
+  ai_disclosure_required: boolean;
+  ai_disclosure_confirmed: boolean;
+  ai_disclosure_text: string;
+  readiness_score: number;
+  publication_evidence: PublicationEvidence;
+  eligible: boolean;
+  ineligible_reason: string;
+  video_masters: ConsoleVideoMasterOption[];
+  thumbnails: ConsoleThumbnailOption[];
+  selected_thumbnail_id: number | null;
+}
+
+export interface PublishingConsoleOptionsResponse {
+  releases: ConsoleReleaseOption[];
+  channels: YouTubeChannelConnectionItem[];
+  privacy_options: ('private' | 'unlisted' | 'public')[];
+  youtube_publishing_enabled: boolean;
+  provider_mode: string;
+  simulation_warning: string;
+}
+
+export interface ReadinessChecklistItem {
+  key: string;
+  label: string;
+  status: 'PASS' | 'FAIL' | 'WARNING';
+  detail: string;
+}
+
+export interface PublishingConsolePreflightResponse {
+  passed: boolean;
+  errors: string[];
+  checklist: ReadinessChecklistItem[];
+  idempotency_key: string;
+  schedule_preview: {
+    visibility: string;
+    publication_timezone: string;
+    scheduled_for: string | null;
+    scheduled_for_utc: string | null;
+  };
+}
+
+export interface PublishingConsolePrepareResponse {
+  created: boolean;
+  job: PublishingMonitorJob;
+  checklist: ReadinessChecklistItem[];
+}
+
+export interface PublishingConsoleConfirmResponse {
+  already_confirmed: boolean;
+  job: PublishingMonitorJob;
+}
+
+export interface PublishingMonitorListResponse {
+  jobs: PublishingMonitorJob[];
+  count: number;
+  publishing_enabled: boolean;
+  provider_mode: string;
+}
+
+export interface PublishingSimulationStatusResponse {
+  youtube_publishing_enabled: boolean;
+  upload_provider: string;
+  simulation_active: boolean;
+  external_api_calls_allowed: boolean;
+  chunk_size_bytes: number;
+  max_retries: number;
+}
+
+export interface PublishingReconciliationStatusResponse {
+  stale_threshold_seconds: number;
+  stale_jobs_count: number;
+  publication_unknown_count: number;
+  simulated_complete_count?: number;
+  paused_jobs_count: number;
+  active_jobs_count: number;
 }

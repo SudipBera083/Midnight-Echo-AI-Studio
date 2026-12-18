@@ -2,6 +2,7 @@ import type {
   AgentExecution,
   AgentInfo,
   AnalyticsInsight,
+  AudioWaveformData,
   AnalyticsOverviewResponse,
   AnalyticsSyncJob,
   AnalyticsVideoRow,
@@ -25,6 +26,7 @@ import type {
   GeminiWorkspaceState,
   LyricsValidation,
   LyricsVersion,
+  MediaLibraryItem,
   MonitoringExecutionItem,
   MonitoringIncident,
   MonitoringReliability,
@@ -32,6 +34,7 @@ import type {
   MusicGeneration,
   OverviewResponse,
   ProductionProject,
+  ProjectWorkspaceDetail,
   ProviderConfiguration,
   ProviderHealthEntry,
   ProviderHealthHistoryRecord,
@@ -48,39 +51,133 @@ import type {
   VideoGeneration,
   VideoStoryboard,
   VideoValidation,
+  YouTubeChannelConnectionItem,
+  YouTubeChannelsResponse,
   YouTubeConnectionStatus,
+  YouTubeReleasePackage,
+  PublishingMonitorJob,
+  PublishingMonitorListResponse,
+  PublishingSimulationStatusResponse,
+  PublishingReconciliationStatusResponse,
+  PublishingJobEventItem,
+  PublishingConsoleOptionsResponse,
+  PublishingConsolePreflightResponse,
+  PublishingConsolePrepareResponse,
+  PublishingConsoleConfirmResponse,
 } from '../types/studio';
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '/api/v1').replace(/\/$/, '');
+const UNSAFE_METHODS = new Set(['POST', 'PATCH', 'PUT', 'DELETE']);
+let cachedCsrfToken = '';
+
+export interface AuthUser {
+  id: number;
+  username: string;
+  is_staff: boolean;
+  is_superuser: boolean;
+  is_operator: boolean;
+}
+
+export function getCookie(name: string): string {
+  if (typeof document === 'undefined' || !document.cookie) return '';
+  const prefix = `${name}=`;
+  for (const part of document.cookie.split(';')) {
+    const trimmed = part.trim();
+    if (trimmed.startsWith(prefix)) {
+      return decodeURIComponent(trimmed.slice(prefix.length));
+    }
+  }
+  return '';
+}
+
+export async function ensureCsrfToken(forceRefresh = false): Promise<string> {
+  if (!forceRefresh) {
+    const fromCookie = getCookie('csrftoken');
+    if (fromCookie) {
+      cachedCsrfToken = fromCookie;
+      return fromCookie;
+    }
+    if (cachedCsrfToken) {
+      return cachedCsrfToken;
+    }
+  }
+
+  try {
+    const res = await fetch(`${API_BASE}/auth/csrf/`, {
+      method: 'GET',
+      credentials: 'include',
+    });
+    if (res.ok) {
+      const data = await res.json().catch(() => ({}));
+      const token = getCookie('csrftoken') || String(data.csrfToken || '');
+      cachedCsrfToken = token;
+      return token;
+    }
+  } catch {
+    // Fall back to any cookie present
+  }
+  return getCookie('csrftoken') || cachedCsrfToken;
+}
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method || 'GET').toUpperCase();
   const isFormData = typeof FormData !== 'undefined' && init?.body instanceof FormData;
+  const csrfHeaders: Record<string, string> = {};
+
+  if (UNSAFE_METHODS.has(method)) {
+    const csrfToken = await ensureCsrfToken();
+    if (csrfToken) {
+      csrfHeaders['X-CSRFToken'] = csrfToken;
+    }
+  }
+
   const response = await fetch(`${API_BASE}${path}`, {
     ...init,
+    credentials: 'include',
     headers: {
       ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
+      ...csrfHeaders,
       ...(init?.headers ?? {}),
     },
   });
 
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
+    const detail = String(body.detail || '');
+    if (response.status === 403 && detail.toLowerCase().includes('csrf')) {
+      // Refresh CSRF cookie for subsequent explicit user actions; never auto-retry approval/publish.
+      await ensureCsrfToken(true);
+      throw new Error(
+        `${detail} A fresh security token has been requested — please confirm your action again.`
+      );
+    }
     if (response.status === 401) {
       throw new Error(
-        body.detail || 'Authentication required (HTTP 401). Please sign in as an authorized operator.'
+        detail || 'Authentication required (HTTP 401). Please sign in as an authorized operator.'
       );
     }
     if (response.status === 403) {
       throw new Error(
-        body.detail || 'Permission denied (HTTP 403). Staff/operator privileges are required.'
+        detail || 'Permission denied (HTTP 403). Staff/operator privileges are required.'
       );
     }
-    throw new Error(body.detail || `Request failed with status ${response.status}`);
+    throw new Error(detail || `Request failed with status ${response.status}`);
   }
   return response.json() as Promise<T>;
 }
 
 export const studioApi = {
+  ensureCsrfToken,
+  getCurrentUser: () => request<AuthUser>('/auth/me/'),
+  login: (username: string, password: string) =>
+    request<AuthUser>('/auth/login/', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+  logout: () =>
+    request<{ status: string }>('/auth/logout/', {
+      method: 'POST',
+    }),
   getOverview: () => request<OverviewResponse>('/overview/'),
   getAgents: () => request<{ agents: AgentInfo[] }>('/agents/'),
   getHealth: () => request<SystemHealth>('/health/'),
@@ -573,5 +670,163 @@ export const studioApi = {
     request<DesktopJobApproveResponse>(`/desktop-jobs/${jobId}/approve-track/`, {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+  getReleasePackage: (projectId: number) =>
+    request<YouTubeReleasePackage>(`/projects/${projectId}/release/`),
+  createReleasePackage: (projectId: number) =>
+    request<YouTubeReleasePackage>(`/projects/${projectId}/release/`, {
+      method: 'POST',
+    }),
+  updateReleaseMetadata: (
+    projectId: number,
+    payload: Partial<{
+      youtube_title: string;
+      description: string;
+      tags: string[];
+      hashtags: string[];
+      pinned_comment: string;
+      community_post: string;
+      shorts_title: string;
+      shorts_description: string;
+      thumbnail_prompt: string;
+    }>
+  ) =>
+    request<YouTubeReleasePackage>(`/projects/${projectId}/release/metadata/`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  generateReleaseCreative: (projectId: number, preferLlm = true) =>
+    request<YouTubeReleasePackage & { generation_meta?: Record<string, unknown> }>(
+      `/projects/${projectId}/release/generate-creative/`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ prefer_llm: preferLlm }),
+      }
+    ),
+  refreshReleaseAssets: (projectId: number) =>
+    request<YouTubeReleasePackage>(`/projects/${projectId}/release/refresh-assets/`, {
+      method: 'POST',
+    }),
+  generateReleaseThumbnail: (
+    projectId: number,
+    payload: { concept_name?: string; prompt?: string; overlay_text?: string }
+  ) =>
+    request<YouTubeReleasePackage & { thumbnail_result?: Record<string, unknown> }>(
+      `/projects/${projectId}/release/thumbnails/generate/`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+  selectReleaseThumbnail: (projectId: number, thumbId: number) =>
+    request<YouTubeReleasePackage>(
+      `/projects/${projectId}/release/thumbnails/${thumbId}/select/`,
+      { method: 'POST' }
+    ),
+  confirmReleaseDisclosure: (
+    projectId: number,
+    payload: { confirmed: boolean; ai_disclosure_required?: boolean; ai_disclosure_text?: string }
+  ) =>
+    request<YouTubeReleasePackage>(`/projects/${projectId}/release/disclosure/`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  transitionReleaseStatus: (
+    projectId: number,
+    payload: { status: 'draft' | 'ready_for_review' | 'approved'; notes?: string }
+  ) =>
+    request<YouTubeReleasePackage>(`/projects/${projectId}/release/status/`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  authorizeReleasePublish: (projectId: number) =>
+    request<YouTubeReleasePackage>(`/projects/${projectId}/release/authorize-publish/`, {
+      method: 'POST',
+    }),
+  getMediaLibrary: (params?: {
+    project_id?: number;
+    asset_type?: string;
+    search?: string;
+    approved_only?: boolean;
+    version?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.project_id) qs.set('project_id', String(params.project_id));
+    if (params?.asset_type) qs.set('asset_type', params.asset_type);
+    if (params?.search) qs.set('search', params.search);
+    if (params?.approved_only) qs.set('approved_only', '1');
+    if (params?.version) qs.set('version', params.version);
+    const s = qs.toString();
+    return request<{ total: number; items: MediaLibraryItem[] }>(
+      `/media/library/${s ? `?${s}` : ''}`
+    );
+  },
+  getProjectWorkspace: (projectId: number) =>
+    request<ProjectWorkspaceDetail>(`/projects/${projectId}/workspace/`),
+  getAudioWaveform: (generationId: number) =>
+    request<AudioWaveformData>(`/media/audio/${generationId}/waveform/`),
+  getYouTubeChannels: () => request<YouTubeChannelsResponse>('/youtube/channels/'),
+  disconnectYouTubeChannel: (channelId: number) =>
+    request<YouTubeChannelConnectionItem>(`/youtube/channels/${channelId}/disconnect/`, {
+      method: 'POST',
+    }),
+  getPublishingMonitorJobs: (params?: { status?: string; project_id?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.status) qs.set('status', params.status);
+    if (params?.project_id) qs.set('project_id', String(params.project_id));
+    const s = qs.toString();
+    return request<PublishingMonitorListResponse>(`/publishing/jobs/${s ? `?${s}` : ''}`);
+  },
+  getPublishingMonitorJobDetail: (jobId: number) =>
+    request<PublishingMonitorJob>(`/publishing/jobs/${jobId}/`),
+  getPublishingMonitorJobEvents: (jobId: number) =>
+    request<{ job_id: number; events: PublishingJobEventItem[] }>(`/publishing/jobs/${jobId}/events/`),
+  getPublishingSimulationStatus: () =>
+    request<PublishingSimulationStatusResponse>('/publishing/simulation-status/'),
+  getPublishingReconciliationStatus: () =>
+    request<PublishingReconciliationStatusResponse>('/publishing/reconciliation-status/'),
+  getPublishingConsoleOptions: () =>
+    request<PublishingConsoleOptionsResponse>('/publishing/console/options/'),
+  runPublishingConsolePreflight: (payload: {
+    release_package_id: number;
+    channel_connection_id: number | null;
+    visibility: string;
+    scheduled_for?: string | null;
+    publication_timezone?: string;
+  }) =>
+    request<PublishingConsolePreflightResponse>('/publishing/console/preflight/', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  preparePublishingConsoleJob: (payload: {
+    release_package_id: number;
+    channel_connection_id: number;
+    visibility: string;
+    scheduled_for?: string | null;
+    publication_timezone?: string;
+  }) =>
+    request<PublishingConsolePrepareResponse>('/publishing/console/prepare/', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getPublishingConsoleReview: (jobId: number) =>
+    request<{
+      job: PublishingMonitorJob;
+      release: PublishingConsoleOptionsResponse['releases'][number] | null;
+      channel: YouTubeChannelConnectionItem | null;
+      simulation_warning: string;
+      youtube_publishing_enabled: boolean;
+    }>(`/publishing/console/${jobId}/review/`),
+  confirmPublishingConsoleJob: (
+    jobId: number,
+    payload: { confirm_publish: boolean; confirmation_note?: string }
+  ) =>
+    request<PublishingConsoleConfirmResponse>(`/publishing/console/${jobId}/confirm/`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  cancelPublishingConsoleJob: (jobId: number) =>
+    request<{ job: PublishingMonitorJob }>(`/publishing/console/${jobId}/cancel/`, {
+      method: 'POST',
     }),
 };
