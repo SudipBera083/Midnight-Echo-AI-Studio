@@ -3,7 +3,9 @@ from django.conf import settings
 from django.contrib.auth import authenticate, login, logout
 from django.db import IntegrityError, connection, transaction
 from django.db.models import Max, Sum
+from django.middleware.csrf import get_token
 from django.utils import timezone
+from django.views.decorators.csrf import ensure_csrf_cookie
 import redis as redis_lib
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes
@@ -70,6 +72,7 @@ from .models import (
     VideoScene,
     VideoStoryboard,
     VideoValidation,
+    YouTubeChannelConnection,
     YouTubeVideo,
 )
 from .orchestrator import ProductionOrchestrator
@@ -2988,6 +2991,38 @@ class VideoStoryboardViewSet(viewsets.ModelViewSet):
         project_id = self.request.query_params.get("project")
         return qs.filter(project_id=project_id) if project_id else qs
 
+    def perform_update(self, serializer):
+        from rest_framework.exceptions import PermissionDenied
+
+        if "is_approved" in serializer.validated_data:
+            raise PermissionDenied("Direct modification of is_approved is not permitted; use POST /approve/.")
+        serializer.save()
+
+    @action(detail=True, methods=["post"])
+    def approve(self, request, pk=None):
+        from .desktop_jobs import approve_video_storyboard
+
+        user = getattr(request, "user", None)
+        if not is_operator_user(user):
+            return Response(
+                {"detail": "Storyboard approval requires an authenticated staff/operator user."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        storyboard = self.get_object()
+        data = request.data if isinstance(request.data, dict) else {}
+        actor = getattr(user, "username", "") or "studio_operator"
+        notes = str(data.get("notes") or data.get("reason") or "")
+        try:
+            res = approve_video_storyboard(storyboard.pk, actor=actor, notes=notes)
+        except LookupError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_404_NOT_FOUND)
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        payload = self.get_serializer(res["storyboard"]).data
+        payload["idempotent"] = res["idempotent"]
+        return Response(payload, status=status.HTTP_200_OK)
+
 
 class VideoSceneViewSet(viewsets.ModelViewSet):
     queryset = VideoScene.objects.all()
@@ -3573,6 +3608,14 @@ class SystemSettingViewSet(viewsets.ModelViewSet):
 def healthz(request):
     """Minimal unauthenticated liveness probe for Docker/reverse-proxy healthchecks."""
     return Response({"status": "ok"})
+
+
+@api_view(["GET"])
+@permission_classes([permissions.AllowAny])
+@ensure_csrf_cookie
+def auth_csrf(request):
+    """Issue a CSRF cookie and return the active CSRF token for SPA requests."""
+    return Response({"csrfToken": get_token(request)})
 
 
 @api_view(["POST"])
@@ -4573,6 +4616,160 @@ def desktop_job_approve_lyrics(request, job_id: int):
 
 @api_view(["POST"])
 @permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def desktop_job_recover_chatgpt_output(request, job_id: int):
+    """Persist recovered original ChatGPT outputs onto an existing waiting FULL_SONG_LOOP job."""
+    from .desktop_jobs import recover_chatgpt_output_for_waiting_job
+    from .models import DesktopAutomationJob
+
+    job = DesktopAutomationJob.objects.select_related("project").filter(pk=job_id).first()
+    if not job:
+        return Response({"detail": "DesktopAutomationJob not found."}, status=status.HTTP_404_NOT_FOUND)
+
+    data = request.data if isinstance(request.data, dict) else {}
+    actor = getattr(getattr(request, "user", None), "username", "") or ""
+    try:
+        expected_project_id = int(data.get("expected_project_id"))
+    except (TypeError, ValueError):
+        return Response({"detail": "Valid expected_project_id is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        updated = recover_chatgpt_output_for_waiting_job(
+            job,
+            expected_uuid=str(data.get("expected_uuid") or ""),
+            expected_project_id=expected_project_id,
+            retrieved_lyrics=str(data.get("retrieved_lyrics") or ""),
+            retrieved_prompt=str(data.get("retrieved_prompt") or ""),
+            conversation_id=str(data.get("conversation_id") or ""),
+            actor=actor,
+            reason=str(data.get("reason") or ""),
+        )
+        return Response({"job": DesktopAutomationJobSerializer(updated).data}, status=status.HTTP_200_OK)
+    except ValueError as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def music_generation_register_audio(request, generation_id: int):
+    """Attach a validated, unapproved audio file upload to an existing MusicGeneration record."""
+    from .desktop_jobs import register_unapproved_music_generation_audio
+
+    data = request.data if hasattr(request, "data") else {}
+    try:
+        project_id = int(data.get("project_id"))
+    except (TypeError, ValueError):
+        return Response({"detail": "Valid project_id is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+    uploaded_file = request.FILES.get("file") if hasattr(request, "FILES") else None
+    if uploaded_file is None:
+        return Response({"detail": "An audio file upload ('file') is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+    actor = getattr(getattr(request, "user", None), "username", "") or "studio_operator"
+    try:
+        res = register_unapproved_music_generation_audio(
+            generation_id,
+            project_id=project_id,
+            uploaded_file=uploaded_file,
+            actor=actor,
+        )
+    except LookupError as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_404_NOT_FOUND)
+    except ValueError as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+    gen = res["generation"]
+    return Response(
+        {
+            "generation_id": gen.pk,
+            "project_id": gen.project_id,
+            "version_number": gen.version_number,
+            "audio_file_path": gen.audio_file_path,
+            "original_filename": res["original_filename"],
+            "sha256": res["sha256"],
+            "file_size_bytes": gen.file_size_bytes,
+            "duration_seconds": gen.duration_seconds,
+            "sample_rate": gen.sample_rate,
+            "channels": gen.channels,
+            "is_approved": gen.is_approved,
+            "status": gen.status,
+            "idempotent": res["idempotent"],
+        },
+        status=status.HTTP_200_OK,
+    )
+
+
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def project_audio_to_video_handoff(request, project_id: int):
+    """Transition a FULL_SONG_LOOP project from IDEA_RESEARCH to VIDEO_STORYBOARD after audio approval."""
+    from .desktop_jobs import handoff_approved_audio_to_video_storyboard
+
+    data = request.data if isinstance(request.data, dict) else {}
+    try:
+        generation_id = int(data.get("music_generation_id"))
+    except (TypeError, ValueError):
+        return Response({"detail": "Valid music_generation_id is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+    actor = getattr(getattr(request, "user", None), "username", "") or "studio_operator"
+    try:
+        res = handoff_approved_audio_to_video_storyboard(
+            project_id,
+            generation_id=generation_id,
+            actor=actor,
+        )
+    except LookupError as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_404_NOT_FOUND)
+    except ValueError as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+    proj = res["project"]
+    return Response(
+        {
+            "project_id": proj.pk,
+            "current_state": proj.current_state,
+            "handoff": res["handoff"],
+            "idempotent": res["idempotent"],
+        },
+        status=status.HTTP_200_OK,
+    )
+
+
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
+def desktop_job_complete_with_approved(request, job_id: int):
+    """Complete a FULL_SONG_LOOP DesktopAutomationJob using an already-approved MusicGeneration."""
+    from .desktop_jobs import complete_desktop_job_from_approved_generation
+
+    data = request.data if isinstance(request.data, dict) else {}
+    try:
+        generation_id = int(data.get("music_generation_id"))
+    except (TypeError, ValueError):
+        return Response({"detail": "Valid music_generation_id is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+    actor = getattr(getattr(request, "user", None), "username", "") or "studio_operator"
+    try:
+        res = complete_desktop_job_from_approved_generation(
+            job_id,
+            generation_id=generation_id,
+            actor=actor,
+        )
+    except LookupError as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_404_NOT_FOUND)
+    except ValueError as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+    return Response(
+        {
+            "job": DesktopAutomationJobSerializer(res["job"]).data,
+            "music_generation_id": res["music_generation"].pk,
+            "idempotent": res["idempotent"],
+        },
+        status=status.HTTP_200_OK,
+    )
+
+
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated, IsStudioOperator])
 def register_video_generation_as_scene(request, project_id: int, vg_id: int):
     """Register a validated, imported VideoGeneration as a VideoScene on a project storyboard."""
     from pathlib import Path
@@ -4876,8 +5073,27 @@ def youtube_readiness(request):
 @api_view(["POST"])
 @permission_classes([permissions.IsAuthenticated, IsStudioOperator])
 def youtube_connect(request):
+    """Legacy global OAuth initiation is disabled; real OAuth remains gated."""
+    if not getattr(settings, "YOUTUBE_PUBLISHING_ENABLED", False):
+        return Response(
+            {"detail": "YouTube OAuth initiation is disabled (YOUTUBE_PUBLISHING_ENABLED=False)."},
+            status=status.HTTP_501_NOT_IMPLEMENTED,
+        )
+    channel_id = (request.data or {}).get("channel_connection_id") if isinstance(request.data, dict) else None
+    if not channel_id:
+        return Response(
+            {"detail": "channel_connection_id is required; global OAuth flow is disabled."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    channel_conn = get_object_or_404(YouTubeChannelConnection, pk=channel_id)
     try:
-        return Response(YouTubeOAuthManager().create_authorization_url())
+        return Response(
+            YouTubeOAuthManager().create_channel_authorization_url(
+                user=request.user,
+                channel_conn=channel_conn,
+                session_key=getattr(request.session, "session_key", "") or "",
+            )
+        )
     except (ProviderUnavailableError, ProviderError) as exc:
         return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -4885,15 +5101,31 @@ def youtube_connect(request):
 @api_view(["GET"])
 @permission_classes([permissions.IsAuthenticated, IsStudioOperator])
 def youtube_oauth_callback(request):
+    """Channel-specific OAuth callback; rejects global/unauthenticated/replayed callbacks."""
+    if not getattr(settings, "YOUTUBE_PUBLISHING_ENABLED", False):
+        return Response(
+            {"detail": "YouTube OAuth callback is disabled (YOUTUBE_PUBLISHING_ENABLED=False)."},
+            status=status.HTTP_501_NOT_IMPLEMENTED,
+        )
     oauth_error = request.query_params.get("error", "")
     if oauth_error:
         return Response({"detail": f"OAuth authorization rejected: {oauth_error}"}, status=status.HTTP_400_BAD_REQUEST)
     code = request.query_params.get("code", "")
     state = request.query_params.get("state", "")
-    if not code or not state:
-        return Response({"detail": "Missing code or state parameter."}, status=status.HTTP_400_BAD_REQUEST)
+    channel_id = request.query_params.get("channel_connection_id", "")
+    if not code or not state or not str(channel_id).isdigit():
+        return Response({"detail": "Missing code, state, or channel_connection_id."}, status=status.HTTP_400_BAD_REQUEST)
+    channel_conn = get_object_or_404(YouTubeChannelConnection, pk=int(channel_id))
     try:
-        return Response(YouTubeOAuthManager().exchange_code(code=code, state=state))
+        return Response(
+            YouTubeOAuthManager().exchange_channel_code(
+                user=request.user,
+                channel_conn=channel_conn,
+                code=code,
+                state=state,
+                session_key=getattr(request.session, "session_key", "") or "",
+            )
+        )
     except (ProviderUnavailableError, ProviderError) as exc:
         return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 

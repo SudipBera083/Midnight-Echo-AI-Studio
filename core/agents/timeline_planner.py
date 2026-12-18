@@ -149,6 +149,7 @@ def plan_storyboard_timeline(
     *,
     probe_files: bool = True,
     completeness_tolerance_seconds: float = 0.5,
+    scene_path_overrides: dict[int, str] | None = None,
 ) -> dict[str, Any]:
     """
     Inspect a VideoStoryboard's ordered VideoScenes against its approved MusicGeneration.
@@ -171,7 +172,8 @@ def plan_storyboard_timeline(
 
     for sc in scenes_qs:
         planned_dur = round(max(0.0, float(sc.end_time_seconds) - float(sc.start_time_seconds)), 3)
-        fp = (sc.scene_file_path or "").strip()
+        override_fp = (scene_path_overrides or {}).get(sc.scene_number)
+        fp = (override_fp if override_fp else sc.scene_file_path or "").strip()
         file_exists = bool(fp and Path(fp).is_file())
         actual_dur: float | None = None
         probe_error = ""
@@ -234,6 +236,8 @@ def plan_storyboard_timeline(
                 "planned_duration_seconds": planned_dur,
                 "actual_duration_seconds": actual_dur,
                 "file_exists": file_exists,
+                "source_path": fp,
+                "is_derived_override": bool(override_fp),
                 "is_approved": sc.is_approved,
                 "probe_error": probe_error,
                 "visual_shots": shots_data,

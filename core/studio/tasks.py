@@ -7,6 +7,14 @@ from .monitoring_tasks import (  # noqa: F401
     reconcile_monitoring_incidents_task,
     run_system_monitoring_task,
 )
+from .publishing_tasks import (  # noqa: F401
+    publish_initiate_task,
+    publish_preflight_task,
+    publish_reconcile_task,
+    publish_upload_chunks_task,
+    publish_verify_processing_task,
+    publish_verify_publication_task,
+)
 from django.core.cache import cache
 from django.utils import timezone
 

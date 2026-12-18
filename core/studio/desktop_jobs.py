@@ -810,3 +810,766 @@ def approve_desktop_job_lyrics(
             ]
         )
         return locked
+
+
+def recover_chatgpt_output_for_waiting_job(
+    job: DesktopAutomationJob,
+    *,
+    expected_uuid: str,
+    expected_project_id: int,
+    retrieved_lyrics: str,
+    retrieved_prompt: str,
+    conversation_id: str,
+    actor: str,
+    reason: str = "",
+) -> DesktopAutomationJob:
+    """
+    Narrow, atomic recovery service to persist original ChatGPT outputs onto an existing
+    WAITING_FOR_HUMAN_FEEDBACK FULL_SONG_LOOP job without changing job status or approval state.
+    """
+    clean_actor = (actor or "").strip()[:150]
+    if not clean_actor:
+        raise ValueError("An authenticated studio operator actor is required.")
+    clean_reason = redact_sensitive_text(str(reason or "Recovered original ChatGPT response.")).strip()[:300]
+    clean_conv_id = redact_sensitive_text(str(conversation_id or "")).strip()[:120]
+    if not clean_conv_id:
+        raise ValueError("conversation_id is required.")
+
+    lyrics_val = str(retrieved_lyrics or "")
+    prompt_val = str(retrieved_prompt or "")
+    if not lyrics_val.strip():
+        raise ValueError("retrieved_lyrics must be non-empty.")
+    if not prompt_val.strip():
+        raise ValueError("retrieved_prompt must be non-empty.")
+
+    with transaction.atomic():
+        locked = DesktopAutomationJob.objects.select_for_update().get(pk=job.pk)
+        if str(locked.job_uuid) != str(expected_uuid or "").strip():
+            raise ValueError("Job UUID does not match expected target.")
+        if locked.project_id != int(expected_project_id):
+            raise ValueError("Project ID does not match expected target.")
+        if locked.job_type != DesktopJobType.FULL_SONG_LOOP:
+            raise ValueError("Recovery only applies to FULL_SONG_LOOP jobs.")
+        if locked.status != DesktopJobStatus.WAITING_FOR_HUMAN_FEEDBACK:
+            raise ValueError(f"Cannot recover outputs when job status is {locked.status}.")
+        if (locked.retrieved_lyrics or "").strip():
+            raise ValueError("retrieved_lyrics already exists; refusing to overwrite.")
+        if (locked.retrieved_prompt or "").strip():
+            raise ValueError("retrieved_prompt already exists; refusing to overwrite.")
+
+        payload = dict(locked.input_payload or {})
+        if payload.get("chatgpt_output_recovered") is True:
+            raise ValueError("ChatGPT output has already been recovered for this job.")
+
+        now = timezone.now()
+        payload["chatgpt_output_recovered"] = True
+        payload["recovery_source"] = "original ChatGPT conversation"
+        payload["recovery_conversation_id"] = clean_conv_id
+        payload["recovery_timestamp"] = now.isoformat()
+        payload["recovery_actor"] = clean_actor
+        payload["recovery_reason"] = clean_reason
+
+        locked.retrieved_lyrics = lyrics_val
+        locked.retrieved_prompt = prompt_val
+        locked.input_payload = payload
+        logs = list(locked.action_log or [])
+        logs.append(
+            {
+                "timestamp": now.isoformat(),
+                "step": "chatgpt_output_recovered",
+                "message": f"Operator {clean_actor} recovered original ChatGPT output from {clean_conv_id}.",
+            }
+        )
+        locked.action_log = logs[-100:]
+        locked.save(
+            update_fields=[
+                "retrieved_lyrics",
+                "retrieved_prompt",
+                "input_payload",
+                "action_log",
+                "updated_at",
+            ]
+        )
+        return locked
+
+
+def register_prompt_revision_for_job(
+    job: DesktopAutomationJob,
+    *,
+    revised_prompt: str,
+    actor: str = "studio_operator",
+    v1_audio_path: str = "",
+    v1_audio_metadata: dict[str, Any] | None = None,
+    notes: str = "",
+) -> dict[str, Any]:
+    """
+    Register an approved revised Gemini prompt (e.g. Version 2) as a separate
+    MusicGeneration revision associated with the existing project and job,
+    preserving the original Version 1 prompt, approved lyrics, and any v1 audio.
+    """
+    from .models import ExecutionStatus, LyricsVersion, MusicGeneration
+
+    clean_actor = (actor or "studio_operator").strip()[:150]
+    clean_prompt = str(revised_prompt or "").strip()
+    if not clean_prompt:
+        raise ValueError("revised_prompt must be non-empty.")
+
+    with transaction.atomic():
+        locked = DesktopAutomationJob.objects.select_for_update().select_related("project").get(pk=job.pk)
+        if not (locked.retrieved_lyrics or "").strip() or not (locked.retrieved_prompt or "").strip():
+            raise ValueError("Original retrieved_lyrics and retrieved_prompt must exist before registering a revision.")
+
+        payload = dict(locked.input_payload or {})
+        existing_revisions = list(payload.get("prompt_revisions") or [])
+        if any(r.get("prompt") == clean_prompt for r in existing_revisions if isinstance(r, dict)):
+            raise ValueError("This revised prompt is already registered for this job.")
+
+        project = locked.project
+        lv = LyricsVersion.objects.filter(project=project, is_approved=True).order_by("-version_number").first()
+        if lv is None:
+            next_lv_num = (LyricsVersion.objects.filter(project=project).order_by("-version_number").values_list("version_number", flat=True).first() or 0) + 1
+            lv = LyricsVersion.objects.create(
+                project=project,
+                version_number=next_lv_num,
+                language=str(payload.get("language") or "English"),
+                model_used="chatgpt-creative-engine",
+                content=locked.retrieved_lyrics,
+                is_approved=True,
+                revision_notes="Preserved original approved lyrics from DesktopAutomationJob.",
+            )
+
+        mg_v1 = MusicGeneration.objects.filter(project=project, version_number=1).first()
+        if mg_v1 is None:
+            meta = dict(v1_audio_metadata or {})
+            mg_v1 = MusicGeneration.objects.create(
+                project=project,
+                lyrics_version=lv,
+                version_number=1,
+                provider_name="gemini-web",
+                model_used="gemini-music",
+                genre=str(payload.get("genre") or "Ambient Acoustic")[:100],
+                bpm=int(meta.get("bpm") or 76),
+                mood=str(payload.get("emotional_identity") or "")[:100],
+                generation_prompt=locked.retrieved_prompt,
+                target_duration_seconds=int(meta.get("target_duration_seconds") or 180),
+                status=ExecutionStatus.COMPLETED if v1_audio_path else ExecutionStatus.PENDING,
+                audio_file_path=str(v1_audio_path or "")[:500],
+                mime_type=str(meta.get("mime_type") or ("audio/mpeg" if v1_audio_path else ""))[:64],
+                file_size_bytes=int(meta.get("file_size_bytes") or 0),
+                duration_seconds=float(meta.get("duration_seconds") or 0.0),
+                sample_rate=int(meta.get("sample_rate") or 0),
+                channels=int(meta.get("channels") or 0),
+                is_selected=False,
+                is_approved=False,
+                provider_metadata={
+                    "desktop_job_id": locked.pk,
+                    "desktop_job_uuid": str(locked.job_uuid),
+                    "version": 1,
+                },
+            )
+
+        next_mg_num = (
+            MusicGeneration.objects.filter(project=project)
+            .order_by("-version_number")
+            .values_list("version_number", flat=True)
+            .first()
+            or 1
+        ) + 1
+        mg_rev = MusicGeneration.objects.create(
+            project=project,
+            lyrics_version=lv,
+            version_number=next_mg_num,
+            provider_name="gemini-web",
+            model_used="gemini-music",
+            genre=str(payload.get("genre") or "Ambient Acoustic")[:100],
+            bpm=76,
+            mood="Reflective, vulnerable, hopeful, transformative",
+            generation_prompt=clean_prompt,
+            target_duration_seconds=195,
+            status=ExecutionStatus.PENDING,
+            is_selected=False,
+            is_approved=False,
+            provider_metadata={
+                "desktop_job_id": locked.pk,
+                "desktop_job_uuid": str(locked.job_uuid),
+                "version": next_mg_num,
+                "parent_music_generation_id": mg_v1.pk,
+                "notes": redact_sensitive_text(str(notes or "")).strip()[:300],
+            },
+        )
+
+        now = timezone.now()
+        existing_revisions.append(
+            {
+                "version": next_mg_num,
+                "music_generation_id": mg_rev.pk,
+                "lyrics_version_id": lv.pk,
+                "prompt": clean_prompt,
+                "registered_by": clean_actor,
+                "registered_at": now.isoformat(),
+                "notes": redact_sensitive_text(str(notes or "")).strip()[:300],
+            }
+        )
+        payload["prompt_revisions"] = existing_revisions
+        payload["active_prompt_version"] = next_mg_num
+        locked.input_payload = payload
+
+        logs = list(locked.action_log or [])
+        logs.append(
+            {
+                "timestamp": now.isoformat(),
+                "step": "prompt_revision_registered",
+                "message": f"Operator {clean_actor} registered prompt v{next_mg_num} (MusicGeneration #{mg_rev.pk}) while preserving v1 assets.",
+            }
+        )
+        locked.action_log = logs[-100:]
+        locked.save(update_fields=["input_payload", "action_log", "updated_at"])
+
+        return {
+            "job": locked,
+            "lyrics_version": lv,
+            "v1_music_generation": mg_v1,
+            "revised_music_generation": mg_rev,
+        }
+
+
+def _validate_audio_file_for_registration(audio_path: Path) -> dict[str, Any]:
+    """
+    Validate an audio file on disk using existing phase3 analyzers (WAV PCM or ffprobe + ffmpeg volumedetect).
+    Rejects empty, corrupted, zero-duration, missing-stream, or silent audio.
+    """
+    import subprocess
+    from agents.phase3 import _analyze_wav_pcm, _run_ffprobe
+
+    if not audio_path.exists() or not audio_path.is_file():
+        raise ValueError("Audio file does not exist on disk.")
+    size_bytes = audio_path.stat().st_size
+    if size_bytes <= 0:
+        raise ValueError("Audio file is empty (0 bytes).")
+
+    ext = audio_path.suffix.lower()
+    if ext not in SUPPORTED_AUDIO_EXTS:
+        raise ValueError(f"Unsupported audio format '{ext}'.")
+
+    if ext == ".wav":
+        try:
+            info = _analyze_wav_pcm(audio_path)
+        except (wave.Error, EOFError, OSError) as exc:
+            raise ValueError(f"Corrupted WAV audio file: {exc}") from exc
+        duration = float(info.get("duration_seconds") or 0.0)
+        sample_rate = int(info.get("sample_rate") or 0)
+        channels = int(info.get("channels") or 0)
+        rms_db = info.get("rms_loudness_db")
+        if duration <= 0.0 or sample_rate <= 0 or channels <= 0:
+            raise ValueError("WAV file contains invalid or zero-duration audio.")
+        if rms_db is not None and float(rms_db) <= -70.0:
+            raise ValueError("Audio file appears to be silent.")
+        return {
+            "duration_seconds": round(duration, 2),
+            "sample_rate": sample_rate,
+            "channels": channels,
+            "mime_type": "audio/wav",
+        }
+
+    probe = _run_ffprobe(audio_path)
+    if probe is None:
+        raise ValueError(f"Cannot validate '{ext}' audio because ffprobe is unavailable.")
+    streams = [s for s in probe.get("streams", []) if s.get("codec_type") == "audio"]
+    if not streams:
+        raise ValueError("Corrupted or non-audio file: no audio stream found.")
+    s0 = streams[0]
+    fmt = probe.get("format", {})
+    duration = float(fmt.get("duration") or s0.get("duration") or 0.0)
+    sample_rate = int(s0.get("sample_rate") or 0)
+    channels = int(s0.get("channels") or 0)
+    if sample_rate <= 0 or channels <= 0:
+        raise ValueError("Corrupted audio stream: invalid sample rate or channels.")
+
+    # Check silence via ffmpeg volumedetect if available
+    proc = subprocess.run(
+        ["ffmpeg", "-v", "info", "-i", str(audio_path), "-af", "volumedetect", "-f", "null", "-"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        raise ValueError("Corrupted audio file: ffmpeg failed to decode stream.")
+    mean_vol = None
+    for line in (proc.stderr or "").splitlines():
+        if "mean_volume:" in line:
+            try:
+                mean_vol = float(line.split("mean_volume:")[1].split("dB")[0].strip())
+            except (ValueError, IndexError):
+                pass
+        if duration <= 0.0 and "Duration:" in line:
+            # Fallback duration parse if container header omitted it
+            pass
+    if mean_vol is not None and mean_vol <= -70.0:
+        raise ValueError("Audio file appears to be silent.")
+    if duration <= 0.0:
+        bit_rate = float(fmt.get("bit_rate") or s0.get("bit_rate") or 0.0)
+        if bit_rate > 0:
+            duration = round((size_bytes * 8.0) / bit_rate, 2)
+    if duration <= 0.0:
+        raise ValueError("Audio file has zero duration.")
+
+    mime_type = mimetypes.guess_type(audio_path.name)[0] or "audio/mpeg"
+    return {
+        "duration_seconds": round(duration, 2),
+        "sample_rate": sample_rate,
+        "channels": channels,
+        "mime_type": mime_type,
+    }
+
+
+def register_unapproved_music_generation_audio(
+    generation_id: int,
+    *,
+    project_id: int,
+    uploaded_file: Any = None,
+    source_path: str | Path | None = None,
+    actor: str = "studio_operator",
+    original_filename: str = "",
+    validator_fn: Any = None,
+) -> dict[str, Any]:
+    """
+    Safely attach a validated, unapproved audio file to an existing MusicGeneration record.
+    Never modifies is_approved, never forces status transitions, and never overwrites a
+    different existing audio asset.
+    """
+    import hashlib
+    import re
+    import tempfile
+    from .models import MusicGeneration
+
+    clean_actor = (actor or "").strip()[:150]
+    if not clean_actor:
+        raise ValueError("An authenticated operator actor is required.")
+
+    if uploaded_file is not None:
+        raw_name = Path(getattr(uploaded_file, "name", "") or original_filename or "track.mp3").name
+        if hasattr(uploaded_file, "seek"):
+            uploaded_file.seek(0)
+        raw_bytes = uploaded_file.read()
+    elif source_path is not None:
+        src = Path(source_path)
+        if not src.exists() or not src.is_file():
+            raise ValueError("Source audio file does not exist.")
+        raw_name = Path(original_filename or src.name).name
+        raw_bytes = src.read_bytes()
+    else:
+        raise ValueError("An audio file upload or source path is required.")
+
+    if not raw_bytes:
+        raise ValueError("Audio file is empty (0 bytes).")
+
+    ext = Path(raw_name).suffix.lower()
+    if ext not in SUPPORTED_AUDIO_EXTS:
+        raise ValueError(f"Unsupported audio format '{ext}'.")
+
+    sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("._") or f"track{ext}"
+    if not safe_name.lower().endswith(ext):
+        safe_name = f"{safe_name}{ext}"
+
+    with transaction.atomic():
+        locked = (
+            MusicGeneration.objects.select_for_update()
+            .select_related("project")
+            .filter(pk=generation_id)
+            .first()
+        )
+        if locked is None:
+            raise LookupError(f"MusicGeneration #{generation_id} not found.")
+        if locked.project_id != int(project_id):
+            raise ValueError("MusicGeneration does not belong to the specified project.")
+
+        meta = dict(locked.provider_metadata or {})
+        existing_sha = str(meta.get("audio_sha256") or "")
+        existing_path = (locked.audio_file_path or "").strip()
+
+        if existing_path:
+            if existing_sha == sha256:
+                return {
+                    "generation": locked,
+                    "sha256": sha256,
+                    "original_filename": str(meta.get("original_filename") or raw_name),
+                    "idempotent": True,
+                }
+            raise ValueError("MusicGeneration already has a different audio asset; refusing to overwrite.")
+
+        # Reject cross-generation asset reuse
+        for other in MusicGeneration.objects.exclude(pk=locked.pk).only("id", "provider_metadata"):
+            other_meta = other.provider_metadata if isinstance(other.provider_metadata, dict) else {}
+            if str(other_meta.get("audio_sha256") or "") == sha256:
+                raise ValueError(
+                    f"Audio asset (SHA-256) is already registered to MusicGeneration #{other.pk}."
+                )
+
+        # Validate audio bytes via temp file before storing in MEDIA_ROOT
+        val_callable = validator_fn or _validate_audio_file_for_registration
+        with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
+            tmp.write(raw_bytes)
+            tmp_path = Path(tmp.name)
+        try:
+            metrics = val_callable(tmp_path)
+        finally:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        dest_dir = Path(settings.MEDIA_ROOT).resolve() / "projects" / str(locked.project_id) / "music"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = dest_dir / f"mg_{locked.pk}_v{locked.version_number}_{safe_name}"
+        if dest_path.exists():
+            existing_dest_sha = hashlib.sha256(dest_path.read_bytes()).hexdigest()
+            if existing_dest_sha != sha256:
+                dest_path = dest_dir / f"mg_{locked.pk}_v{locked.version_number}_{sha256[:8]}_{safe_name}"
+        if not dest_path.exists():
+            dest_path.write_bytes(raw_bytes)
+
+        now = timezone.now()
+        meta["audio_sha256"] = sha256
+        meta["original_filename"] = raw_name
+        meta["registered_by"] = clean_actor
+        meta["registered_at"] = now.isoformat()
+        reg_logs = list(meta.get("registration_log") or [])
+        reg_logs.append(
+            {
+                "timestamp": now.isoformat(),
+                "actor": clean_actor,
+                "action": "registered_unapproved_audio",
+                "filename": raw_name,
+                "sha256": sha256,
+            }
+        )
+        meta["registration_log"] = reg_logs[-20:]
+
+        locked.audio_file_path = str(dest_path)[:500]
+        locked.file_size_bytes = len(raw_bytes)
+        locked.mime_type = str(metrics.get("mime_type") or "audio/mpeg")[:64]
+        locked.duration_seconds = float(metrics.get("duration_seconds") or 0.0)
+        locked.sample_rate = int(metrics.get("sample_rate") or 0)
+        locked.channels = int(metrics.get("channels") or 0)
+        locked.provider_metadata = meta
+        locked.save(
+            update_fields=[
+                "audio_file_path",
+                "file_size_bytes",
+                "mime_type",
+                "duration_seconds",
+                "sample_rate",
+                "channels",
+                "provider_metadata",
+                "updated_at",
+            ]
+        )
+        return {
+            "generation": locked,
+            "sha256": sha256,
+            "original_filename": raw_name,
+            "idempotent": False,
+        }
+
+
+def handoff_approved_audio_to_video_storyboard(
+    project_id: int,
+    *,
+    generation_id: int,
+    actor: str = "studio_operator",
+) -> dict[str, Any]:
+    """
+    Narrow, transactional Audio-to-Video Handoff for a project whose lyrics and audio
+    were produced via DesktopAutomationJob (FULL_SONG_LOOP). Advances IDEA_RESEARCH -> VIDEO_STORYBOARD
+    without regenerating or re-importing assets.
+    """
+    from django.db.models import Q
+    from .models import MusicGeneration, PipelineState, ProductionProject
+    from .state_machine import transition_project
+
+    clean_actor = (actor or "").strip()[:150]
+    if not clean_actor:
+        raise ValueError("An authenticated operator actor is required.")
+
+    with transaction.atomic():
+        locked_project = ProductionProject.objects.select_for_update().filter(pk=project_id).first()
+        if locked_project is None:
+            raise LookupError(f"ProductionProject #{project_id} not found.")
+
+        meta = dict(locked_project.metadata or {})
+        existing_handoff = meta.get("audio_to_video_handoff")
+        if locked_project.current_state == PipelineState.VIDEO_STORYBOARD and isinstance(existing_handoff, dict):
+            if int(existing_handoff.get("music_generation_id") or 0) == int(generation_id):
+                return {"project": locked_project, "handoff": existing_handoff, "idempotent": True}
+            raise ValueError("Project already completed audio-to-video handoff for a different generation.")
+
+        if locked_project.current_state != PipelineState.IDEA_RESEARCH:
+            raise ValueError(
+                f"Audio-to-video handoff requires project state IDEA_RESEARCH, got {locked_project.current_state}."
+            )
+        if existing_handoff is not None:
+            raise ValueError("Audio-to-video handoff metadata already exists for this project.")
+
+        if not DesktopAutomationJob.objects.filter(
+            project=locked_project, job_type=DesktopJobType.FULL_SONG_LOOP
+        ).exists():
+            raise ValueError("Project has no FULL_SONG_LOOP DesktopAutomationJob for handoff.")
+
+        approved_lv = (
+            locked_project.lyrics_versions.filter(is_approved=True).order_by("-version_number").first()
+        )
+        if approved_lv is None:
+            raise ValueError("An approved LyricsVersion is required before audio-to-video handoff.")
+
+        mg = MusicGeneration.objects.select_for_update().filter(pk=generation_id).first()
+        if mg is None:
+            raise LookupError(f"MusicGeneration #{generation_id} not found.")
+        if mg.project_id != locked_project.pk:
+            raise ValueError("MusicGeneration does not belong to the specified project.")
+        if not mg.is_selected:
+            raise ValueError(f"MusicGeneration #{generation_id} must be selected before handoff.")
+        if not mg.is_approved:
+            raise ValueError(f"MusicGeneration #{generation_id} must be approved before handoff.")
+        if (
+            locked_project.music_generations.exclude(pk=mg.pk)
+            .filter(Q(is_approved=True) | Q(is_selected=True))
+            .exists()
+        ):
+            raise ValueError("Conflicting approved or selected MusicGeneration exists for this project.")
+
+        latest_val = mg.validations.first()
+        if latest_val is None or not latest_val.passed:
+            raise ValueError(f"Passing AudioValidation is required for MusicGeneration #{generation_id}.")
+
+        audio_path = Path(mg.audio_file_path) if (mg.audio_file_path or "").strip() else None
+        if audio_path is None or not audio_path.exists() or not audio_path.is_file() or audio_path.stat().st_size <= 0:
+            raise ValueError("Registered audio file does not exist or is unreadable on disk.")
+
+        source_state = locked_project.current_state
+        transition_project(
+            locked_project,
+            PipelineState.VIDEO_STORYBOARD,
+            allow_desktop_audio_handoff=True,
+        )
+        locked_project.refresh_from_db()
+
+        now = timezone.now()
+        handoff_record = {
+            "actor": clean_actor,
+            "timestamp": now.isoformat(),
+            "source_state": source_state,
+            "destination_state": locked_project.current_state,
+            "lyrics_version_id": approved_lv.pk,
+            "music_generation_id": mg.pk,
+            "audio_validation_id": latest_val.pk,
+        }
+        meta["audio_to_video_handoff"] = handoff_record
+        locked_project.metadata = meta
+        locked_project.save(update_fields=["metadata", "updated_at"])
+        return {"project": locked_project, "handoff": handoff_record, "idempotent": False}
+
+
+def complete_desktop_job_from_approved_generation(
+    job_id: int,
+    *,
+    generation_id: int,
+    actor: str = "studio_operator",
+) -> dict[str, Any]:
+    """
+    Complete a FULL_SONG_LOOP DesktopAutomationJob when its linked MusicGeneration
+    has already been registered, validated, and approved—without re-importing audio
+    or creating a duplicate MusicGeneration.
+    """
+    from .models import MusicGeneration
+
+    clean_actor = (actor or "").strip()[:150]
+    if not clean_actor:
+        raise ValueError("An authenticated operator actor is required.")
+
+    with transaction.atomic():
+        locked_job = (
+            DesktopAutomationJob.objects.select_for_update()
+            .select_related("project")
+            .filter(pk=job_id)
+            .first()
+        )
+        if locked_job is None:
+            raise LookupError(f"DesktopAutomationJob #{job_id} not found.")
+        if locked_job.job_type != DesktopJobType.FULL_SONG_LOOP:
+            raise ValueError("Non-duplicating completion only applies to FULL_SONG_LOOP jobs.")
+
+        mg = MusicGeneration.objects.select_for_update().select_related("lyrics_version").filter(pk=generation_id).first()
+        if mg is None:
+            raise LookupError(f"MusicGeneration #{generation_id} not found.")
+        if mg.project_id != locked_job.project_id:
+            raise ValueError("MusicGeneration does not belong to the job's project.")
+
+        if locked_job.status == DesktopJobStatus.COMPLETED:
+            if str(locked_job.imported_asset_id or "") == str(mg.pk):
+                return {"job": locked_job, "music_generation": mg, "idempotent": True}
+            raise ValueError("DesktopAutomationJob is already completed with a different asset.")
+
+        if locked_job.status not in (
+            DesktopJobStatus.WAITING_FOR_HUMAN_FEEDBACK,
+            DesktopJobStatus.RUNNING,
+        ):
+            raise ValueError(f"Cannot complete job when status is {locked_job.status}.")
+
+        if (
+            DesktopAutomationJob.objects.filter(
+                project=locked_job.project,
+                status=DesktopJobStatus.COMPLETED,
+                imported_asset_id=str(mg.pk),
+            )
+            .exclude(pk=locked_job.pk)
+            .exists()
+        ):
+            raise ValueError(f"Another DesktopAutomationJob already completed for MusicGeneration #{mg.pk}.")
+
+        if not mg.lyrics_version or not mg.lyrics_version.is_approved:
+            raise ValueError("Linked LyricsVersion must be approved.")
+        if not mg.is_selected or not mg.is_approved:
+            raise ValueError(f"MusicGeneration #{mg.pk} must be selected and approved.")
+
+        latest_val = mg.validations.first()
+        if latest_val is None or not latest_val.passed:
+            raise ValueError(f"Passing AudioValidation is required for MusicGeneration #{mg.pk}.")
+
+        audio_path = Path(mg.audio_file_path) if (mg.audio_file_path or "").strip() else None
+        if audio_path is None or not audio_path.exists() or not audio_path.is_file() or audio_path.stat().st_size <= 0:
+            raise ValueError("Registered audio file does not exist or is unreadable on disk.")
+
+        validate_job_transition(locked_job, DesktopJobStatus.COMPLETED)
+        now = timezone.now()
+        payload = dict(locked_job.input_payload or {})
+        payload["completed_by"] = clean_actor
+        payload["completed_at"] = now.isoformat()
+        payload["completed_music_generation_id"] = mg.pk
+
+        logs = list(locked_job.action_log or [])
+        logs.append(
+            {
+                "timestamp": now.isoformat(),
+                "step": "completed_with_approved_generation",
+                "message": (
+                    f"Operator {clean_actor} completed Job #{locked_job.pk} using approved "
+                    f"MusicGeneration #{mg.pk} (AudioValidation #{latest_val.pk}) without duplicate import."
+                ),
+            }
+        )
+
+        locked_job.status = DesktopJobStatus.COMPLETED
+        locked_job.current_step = "completed_with_approved_generation"
+        locked_job.imported_asset_id = str(mg.pk)
+        locked_job.downloaded_file_path = str(audio_path)[:500]
+        locked_job.input_payload = payload
+        locked_job.action_log = logs[-100:]
+        locked_job.save(
+            update_fields=[
+                "status",
+                "current_step",
+                "imported_asset_id",
+                "downloaded_file_path",
+                "input_payload",
+                "action_log",
+                "updated_at",
+            ]
+        )
+        return {"job": locked_job, "music_generation": mg, "idempotent": False}
+
+
+def approve_video_storyboard(
+    storyboard_id: int,
+    *,
+    actor: str,
+    notes: str = "",
+) -> dict[str, Any]:
+    """
+    Atomically approve a VideoStoryboard after validating scenes, contiguous timing,
+    and approved/validated audio prerequisites. Records approved_by, approved_at,
+    approval_notes, and an AgentExecution audit record.
+    """
+    from .models import AgentExecution, ExecutionStatus, PipelineState, VideoStoryboard
+
+    clean_actor = (actor or "").strip()[:150]
+    if not clean_actor:
+        raise ValueError("An authenticated operator actor is required.")
+    clean_notes = redact_sensitive_text(str(notes or "")).strip()
+
+    with transaction.atomic():
+        locked = (
+            VideoStoryboard.objects.select_for_update()
+            .select_related("project", "music_generation")
+            .filter(pk=storyboard_id)
+            .first()
+        )
+        if locked is None:
+            raise LookupError(f"VideoStoryboard #{storyboard_id} not found.")
+
+        if locked.is_approved:
+            if locked.approved_by == clean_actor:
+                return {"storyboard": locked, "idempotent": True}
+            raise ValueError(
+                f"VideoStoryboard #{locked.pk} is already approved by {locked.approved_by or 'another actor'}."
+            )
+
+        if locked.project.storyboards.filter(is_approved=True).exclude(pk=locked.pk).exists():
+            raise ValueError("Another VideoStoryboard is already approved for this project.")
+
+        scenes = list(locked.scenes.order_by("scene_number"))
+        if not scenes:
+            raise ValueError("Cannot approve an empty VideoStoryboard with no scenes.")
+
+        prev_end = 0.0
+        for sc in scenes:
+            if sc.start_time_seconds < 0 or sc.end_time_seconds <= sc.start_time_seconds:
+                raise ValueError(f"Invalid timing on Scene #{sc.scene_number}.")
+            if abs(sc.start_time_seconds - prev_end) > 1e-6:
+                raise ValueError(
+                    f"Timeline gap or overlap at Scene #{sc.scene_number}: expected {prev_end}, got {sc.start_time_seconds}."
+                )
+            prev_end = sc.end_time_seconds
+
+        mg = locked.music_generation
+        if mg is None or mg.project_id != locked.project_id:
+            raise ValueError("VideoStoryboard music_generation does not belong to its project.")
+        if not mg.is_selected or not mg.is_approved:
+            raise ValueError("Linked MusicGeneration must be selected and approved before storyboard approval.")
+        latest_val = mg.validations.first()
+        if latest_val is None or not latest_val.passed:
+            raise ValueError("Passing AudioValidation is required before storyboard approval.")
+
+        now = timezone.now()
+        locked.is_approved = True
+        locked.approved_by = clean_actor
+        locked.approved_at = now
+        locked.approval_notes = clean_notes or f"Approved VideoStoryboard #{locked.pk} v{locked.version_number}."
+        locked.save(
+            update_fields=[
+                "is_approved",
+                "approved_by",
+                "approved_at",
+                "approval_notes",
+                "updated_at",
+            ]
+        )
+
+        AgentExecution.objects.create(
+            project=locked.project,
+            agent_name="StoryboardApprovalAudit",
+            stage=PipelineState.VIDEO_STORYBOARD,
+            status=ExecutionStatus.COMPLETED,
+            input_payload={"storyboard_id": locked.pk, "version_number": locked.version_number},
+            output_payload={
+                "storyboard_id": locked.pk,
+                "approved_by": clean_actor,
+                "approved_at": now.isoformat(),
+                "scene_count": len(scenes),
+                "total_duration_seconds": prev_end,
+            },
+            execution_logs=f"Operator {clean_actor} approved VideoStoryboard #{locked.pk} ({len(scenes)} scenes, {prev_end}s).",
+            started_at=now,
+            completed_at=now,
+        )
+        return {"storyboard": locked, "idempotent": False}

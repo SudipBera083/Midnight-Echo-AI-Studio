@@ -112,6 +112,16 @@ class VideoAssemblyAgent(BaseAgent):
         preview_only = bool(payload.get("preview_only", False))
         run_validation = bool(payload.get("run_validation", False))
         use_shortest = bool(payload.get("use_shortest", not enforce_completeness or preview_only))
+        raw_overrides = payload.get("scene_path_overrides") or {}
+        manifest_path = payload.get("assembly_manifest_path")
+        if manifest_path and Path(manifest_path).is_file():
+            manifest_data = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+            for item in manifest_data.get("scenes", []):
+                if "scene_number" in item and "file_path" in item:
+                    raw_overrides[int(item["scene_number"])] = str(item["file_path"])
+        scene_path_overrides: dict[int, str] = {int(k): str(v) for k, v in raw_overrides.items()}
+        target_fps = int(payload.get("target_fps") or 30)
+        target_res = payload.get("target_resolution")
 
         storyboard = (
             project.storyboards.filter(pk=storyboard_id).first()
@@ -131,7 +141,10 @@ class VideoAssemblyAgent(BaseAgent):
         if not scenes:
             return AgentResult(success=False, error_message="Storyboard has no scenes to assemble.")
 
-        missing = [s.scene_number for s in scenes if not s.scene_file_path or not Path(s.scene_file_path).exists()]
+        def _scene_path(sc: VideoScene) -> str:
+            return scene_path_overrides.get(sc.scene_number, sc.scene_file_path or "")
+
+        missing = [s.scene_number for s in scenes if not _scene_path(s) or not Path(_scene_path(s)).exists()]
         if missing:
             return AgentResult(
                 success=False,
@@ -142,7 +155,9 @@ class VideoAssemblyAgent(BaseAgent):
         if enforce_completeness and not preview_only:
             from agents.timeline_planner import plan_storyboard_timeline
 
-            timeline_summary = plan_storyboard_timeline(storyboard, probe_files=True)
+            timeline_summary = plan_storyboard_timeline(
+                storyboard, probe_files=True, scene_path_overrides=scene_path_overrides or None
+            )
             if not timeline_summary["assembly_ready"]:
                 return AgentResult(
                     success=False,
@@ -180,7 +195,10 @@ class VideoAssemblyAgent(BaseAgent):
                 logs=msg,
             )
 
-        width, height = (1080, 1920) if aspect_ratio == "9:16" else (1920, 1080)
+        if target_res and len(target_res) == 2:
+            width, height = int(target_res[0]), int(target_res[1])
+        else:
+            width, height = (1080, 1920) if aspect_ratio == "9:16" else (1920, 1080)
         ensure_media_directories()
         work_dir = (
             Path(settings.MEDIA_ROOT)
@@ -195,7 +213,7 @@ class VideoAssemblyAgent(BaseAgent):
             for scene in scenes:
                 norm_out = work_dir / f"norm_scene_{scene.scene_number}.mp4"
                 cmd = build_ffmpeg_normalize_cmd(
-                    ffmpeg_bin, scene.scene_file_path, str(norm_out), width=width, height=height, fps=30
+                    ffmpeg_bin, _scene_path(scene), str(norm_out), width=width, height=height, fps=target_fps
                 )
                 proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
                 if proc.returncode != 0:

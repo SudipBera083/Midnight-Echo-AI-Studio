@@ -13,6 +13,7 @@ from .models import (
     AnalyticsSyncJob,
     AudioValidation,
     DailyAnalyticsRecord,
+    DesktopAutomationJob,
     ExecutionStatus,
     HealthStatus,
     LyricsVersion,
@@ -22,11 +23,13 @@ from .models import (
     ProviderConfiguration,
     ProviderHealthCheck,
     PublishingJob,
+    ReleasePackageStatus,
     SEOData,
     Thumbnail,
     VideoGeneration,
     VideoScene,
     VideoStoryboard,
+    YouTubeReleasePackage,
     YouTubeVideo,
 )
 from .orchestrator import ProductionOrchestrator, classify_failure
@@ -87,6 +90,19 @@ def command_center_summary(request):
         .exclude(status=ExecutionStatus.COMPLETED)
         .count(),
         "published_videos": YouTubeVideo.objects.filter(published_at__isnull=False).count(),
+        "approved_releases": YouTubeReleasePackage.objects.filter(
+            status__in=[
+                ReleasePackageStatus.APPROVED,
+                ReleasePackageStatus.PUBLISH_AUTHORIZED,
+                ReleasePackageStatus.PUBLISHED,
+            ]
+        ).count(),
+        "pending_release_approvals": YouTubeReleasePackage.objects.filter(
+            status=ReleasePackageStatus.READY_FOR_REVIEW
+        ).count(),
+        "failed_blocked_jobs": DesktopAutomationJob.objects.filter(
+            status__in=["FAILED", "WAITING_FOR_HUMAN_FEEDBACK"]
+        ).count(),
     }
 
     publishing = {
@@ -304,6 +320,18 @@ def command_center_approvals(request):
         {"id": p.pk, "title": p.title, "previous_state": p.previous_state, "reason": redact_sensitive_text(p.error_message)}
         for p in ProductionProject.objects.filter(current_state=PipelineState.WAITING_FOR_USER)[:20]
     ]
+    releases_pending = [
+        {
+            "id": r.pk,
+            "project_id": r.project_id,
+            "project_title": r.project.title,
+            "readiness_score": r.readiness_score,
+            "youtube_title": r.youtube_title,
+        }
+        for r in YouTubeReleasePackage.objects.select_related("project").filter(
+            status=ReleasePackageStatus.READY_FOR_REVIEW
+        )[:20]
+    ]
 
     total_pending = (
         len(lyrics_pending)
@@ -313,6 +341,7 @@ def command_center_approvals(request):
         + len(seo_pending)
         + len(publishing_pending)
         + len(waiting_projects)
+        + len(releases_pending)
     )
 
     return Response(
@@ -325,6 +354,7 @@ def command_center_approvals(request):
             "seo_awaiting_approval": seo_pending,
             "publishing_awaiting_approval": publishing_pending,
             "projects_waiting_for_user": waiting_projects,
+            "releases_awaiting_approval": releases_pending,
         }
     )
 
