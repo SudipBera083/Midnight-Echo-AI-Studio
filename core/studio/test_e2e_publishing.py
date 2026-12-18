@@ -100,24 +100,46 @@ class YouTubePublishingSafetyE2ETests(TestCase):
         )
 
     def test_oauth_token_encryption_and_scope_validation(self):
-        from ai_providers.youtube_oauth import TOKEN_SETTING_KEY
-        from studio.models import SystemSetting
+        from django.contrib.auth.models import User
+        from django.test import override_settings
+        from ai_providers.base import ProviderUnavailableError
+        from studio.models import YouTubeChannelConnection, YouTubeChannelStatus
 
         token_payload = {
             "token": "ya29.secret-token",
             "refresh_token": "1//refresh-secret",
             "scopes": ["https://www.googleapis.com/auth/youtube.upload"],
         }
-        save_encrypted_tokens(token_payload)
-        setting = SystemSetting.objects.get(key=TOKEN_SETTING_KEY)
-        ciphertext = setting.value["ciphertext"]
-        self.assertNotIn("ya29.secret-token", ciphertext)
-        self.assertNotIn("1//refresh-secret", ciphertext)
-        loaded = load_encrypted_tokens()
-        self.assertEqual(loaded["token"], "ya29.secret-token")
-        mgr = YouTubeOAuthManager()
-        self.assertFalse(mgr.has_analytics_scope())
-        delete_encrypted_tokens()
+        # Legacy global SystemSetting token storage must fail closed
+        with self.assertRaises(ProviderUnavailableError):
+            save_encrypted_tokens(token_payload)
+
+        owner = User.objects.create_user(username="e2e_yt_owner", password="pw")
+        channel = YouTubeChannelConnection.objects.create(
+            owner=owner,
+            channel_id="UC_E2E_SEC",
+            channel_title="E2E Test Channel",
+            status=YouTubeChannelStatus.DISCONNECTED,
+        )
+        from cryptography.fernet import Fernet
+        with override_settings(
+            YOUTUBE_TOKEN_ENCRYPTION_KEYS=Fernet.generate_key().decode(),
+            REQUIRE_DEDICATED_YOUTUBE_ENCRYPTION_KEY=True,
+        ):
+            mgr = YouTubeOAuthManager()
+            mgr.store_channel_tokens(
+                channel,
+                access_token="ya29.secret-token",
+                refresh_token="1//refresh-secret",
+                scopes=["https://www.googleapis.com/auth/youtube.upload"],
+            )
+            channel.refresh_from_db()
+            self.assertNotIn("ya29.secret-token", channel.encrypted_access_token)
+            self.assertNotIn("1//refresh-secret", channel.encrypted_refresh_token)
+            loaded = mgr.load_channel_tokens(channel, acting_user=owner)
+            self.assertEqual(loaded["access_token"], "ya29.secret-token")
+            self.assertEqual(loaded["refresh_token"], "1//refresh-secret")
+            self.assertFalse(mgr.get_connection_status(channel_conn=channel)["analytics_authorized"])
 
     def test_unapproved_publishing_blocked_and_duplicate_upload_prevented(self):
         job = PublishingJob.objects.create(

@@ -86,13 +86,12 @@ class Phase94YouTubeOAuthSecurityTests(APITestCase):
         with self.assertRaises(ProviderError):
             mgr.exchange_code(code="auth_code", state="expired_state")
 
-        # Invalid callback endpoint (missing code/state & oauth error param)
+        # Legacy global OAuth callback endpoint is intentionally disabled (HTTP 501)
         self.client.force_authenticate(user=self.operator)
         res = self.client.get("/api/v1/youtube/oauth-callback/")
-        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(res.status_code, status.HTTP_501_NOT_IMPLEMENTED)
         res_err = self.client.get("/api/v1/youtube/oauth-callback/?error=access_denied")
-        self.assertEqual(res_err.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertIn("access_denied", res_err.json()["detail"])
+        self.assertEqual(res_err.status_code, status.HTTP_501_NOT_IMPLEMENTED)
 
         # Missing created_at in pending state is rejected
         SystemSetting.objects.update_or_create(
@@ -109,72 +108,96 @@ class Phase94YouTubeOAuthSecurityTests(APITestCase):
         self.assertNotIn("1//0gFakeRefreshToken12345", redacted)
         self.assertNotIn("supersecret", redacted)
 
-        save_encrypted_tokens(
-            {
-                "token": "ya29.a0AfH6SMFakeAccessToken12345",
-                "refresh_token": "1//0gFakeRefreshToken12345",
-                "client_id": "cid",
-                "client_secret": "csecret_never_leak",
-                "scopes": YOUTUBE_OAUTH_SCOPES,
-                "channel_title": "Midnight Echo Test Channel",
-                "expiry": (datetime.now(dt_timezone.utc) + timedelta(hours=1)).isoformat(),
-            }
-        )
-        self.client.force_authenticate(user=self.operator)
-        with override_settings(YOUTUBE_OAUTH_CLIENT_SECRETS_FILE=str(self.secrets_file)):
-            res = self.client.get("/api/v1/youtube/readiness/")
-            self.assertEqual(res.status_code, status.HTTP_200_OK)
-            data = res.json()
-            self.assertEqual(data["oauth_status"], "CONNECTED")
-            self.assertTrue(data["upload_capable"])
-            self.assertEqual(data["channel_title"], "Midnight Echo Test Channel")
-            body_text = str(data)
-            self.assertNotIn("ya29.", body_text)
-            self.assertNotIn("1//0g", body_text)
-            self.assertNotIn("csecret_never_leak", body_text)
+        from studio.models import YouTubeChannelConnection, YouTubeChannelStatus
 
-            # SystemSettingViewSet must not expose encrypted tokens or pending OAuth state
-            settings_res = self.client.get("/api/v1/system-settings/")
-            self.assertEqual(settings_res.status_code, status.HTTP_200_OK)
-            settings_text = str(settings_res.json())
-            self.assertNotIn("youtube_oauth_credentials_encrypted", settings_text)
-            self.assertNotIn("youtube_oauth_pending_state", settings_text)
+        # Legacy global token storage must fail closed
+        with self.assertRaises(ProviderUnavailableError):
+            save_encrypted_tokens({"token": "ya29.a0AfH6SMFakeAccessToken12345"})
+
+        channel = YouTubeChannelConnection.objects.create(
+            owner=self.operator,
+            channel_id="UC_P94_REDACT",
+            channel_title="Midnight Echo Test Channel",
+            status=YouTubeChannelStatus.DISCONNECTED,
+        )
+        from cryptography.fernet import Fernet
+        with override_settings(
+            YOUTUBE_TOKEN_ENCRYPTION_KEYS=Fernet.generate_key().decode(),
+            REQUIRE_DEDICATED_YOUTUBE_ENCRYPTION_KEY=True,
+        ):
+            mgr = YouTubeOAuthManager(client_secrets_file=str(self.secrets_file))
+            mgr.store_channel_tokens(
+                channel,
+                access_token="ya29.a0AfH6SMFakeAccessToken12345",
+                refresh_token="1//0gFakeRefreshToken12345",
+                scopes=YOUTUBE_OAUTH_SCOPES,
+                expires_at=datetime.now(dt_timezone.utc) + timedelta(hours=1),
+            )
+            self.client.force_authenticate(user=self.operator)
+            with override_settings(YOUTUBE_OAUTH_CLIENT_SECRETS_FILE=str(self.secrets_file)):
+                res = self.client.get("/api/v1/youtube/readiness/")
+                self.assertEqual(res.status_code, status.HTTP_200_OK)
+                data = res.json()
+                self.assertEqual(data["oauth_status"], "DISCONNECTED")
+                body_text = str(data)
+                self.assertNotIn("ya29.", body_text)
+                self.assertNotIn("1//0g", body_text)
+
+                ch_res = self.client.get("/api/v1/youtube/channels/")
+                self.assertEqual(ch_res.status_code, status.HTTP_200_OK)
+                ch_text = str(ch_res.json())
+                self.assertNotIn("ya29.", ch_text)
+                self.assertNotIn("1//0g", ch_text)
+
+                # SystemSettingViewSet must not expose encrypted tokens or pending OAuth state
+                settings_res = self.client.get("/api/v1/system-settings/")
+                self.assertEqual(settings_res.status_code, status.HTTP_200_OK)
+                settings_text = str(settings_res.json())
+                self.assertNotIn("youtube_oauth_credentials_encrypted", settings_text)
+                self.assertNotIn("youtube_oauth_pending_state", settings_text)
 
     def test_token_expiry_detection_and_refresh_failure(self):
-        past = (datetime.now(dt_timezone.utc) - timedelta(hours=2)).isoformat()
-        save_encrypted_tokens(
-            {
-                "token": "ya29.expired",
-                "refresh_token": "",
-                "client_id": "cid",
-                "client_secret": "csec",
-                "scopes": YOUTUBE_OAUTH_SCOPES,
-                "expiry": past,
-            }
-        )
-        mgr = YouTubeOAuthManager(client_secrets_file=str(self.secrets_file))
-        self.assertEqual(mgr.get_readiness_status()["oauth_status"], "EXPIRED")
-        with self.assertRaises(ProviderUnavailableError):
-            mgr.get_credentials()
+        from studio.models import YouTubeChannelConnection, YouTubeChannelStatus
 
-        # With refresh_token, refresh failure raises redacted ProviderError
-        save_encrypted_tokens(
-            {
-                "token": "ya29.expired",
-                "refresh_token": "1//0gRefreshSecretToken999",
-                "client_id": "cid",
-                "client_secret": "csec",
-                "scopes": YOUTUBE_OAUTH_SCOPES,
-                "expiry": past,
-            }
+        past = datetime.now(dt_timezone.utc) - timedelta(hours=2)
+        channel = YouTubeChannelConnection.objects.create(
+            owner=self.operator,
+            channel_id="UC_P94_EXP",
+            channel_title="Expired Channel",
+            status=YouTubeChannelStatus.DISCONNECTED,
         )
-        with patch(
-            "ai_providers.youtube_oauth.Credentials.refresh",
-            side_effect=RuntimeError("refresh failed for 1//0gRefreshSecretToken999"),
+        from cryptography.fernet import Fernet
+        with override_settings(
+            YOUTUBE_TOKEN_ENCRYPTION_KEYS=Fernet.generate_key().decode(),
+            REQUIRE_DEDICATED_YOUTUBE_ENCRYPTION_KEY=True,
         ):
-            with self.assertRaises(ProviderError) as ctx:
-                mgr.get_credentials()
-            self.assertNotIn("1//0gRefreshSecretToken999", str(ctx.exception))
+            mgr = YouTubeOAuthManager(client_secrets_file=str(self.secrets_file))
+            mgr.store_channel_tokens(
+                channel,
+                access_token="ya29.expired",
+                refresh_token="",
+                scopes=YOUTUBE_OAUTH_SCOPES,
+                expires_at=past,
+            )
+            self.assertEqual(mgr.get_readiness_status(channel_conn=channel)["oauth_status"], "EXPIRED")
+            with self.assertRaises(ProviderUnavailableError):
+                mgr.get_channel_credentials(channel, acting_user=self.operator)
+
+            # With refresh_token, refresh failure raises redacted ProviderError
+            mgr.store_channel_tokens(
+                channel,
+                access_token="ya29.expired",
+                refresh_token="1//0gRefreshSecretToken999",
+                scopes=YOUTUBE_OAUTH_SCOPES,
+                expires_at=past,
+            )
+            with patch(
+                "ai_providers.youtube_oauth.Credentials.refresh",
+                side_effect=RuntimeError("refresh failed for 1//0gRefreshSecretToken999"),
+            ):
+                with self.assertRaises(ProviderError) as ctx:
+                    mgr.get_channel_credentials(channel, acting_user=self.operator)
+                self.assertNotIn("1//0gRefreshSecretToken999", str(ctx.exception))
 
     def test_youtube_endpoints_enforce_operator_rbac(self):
         for method, url in (
