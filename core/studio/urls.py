@@ -1,7 +1,7 @@
 from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
-from . import command_center_views, health_views, monitoring_views, views
+from . import channel_views, command_center_views, health_views, media_views, monitoring_views, publishing_console_views, publishing_views, release_views, views
 
 router = DefaultRouter()
 router.register("projects", views.ProductionProjectViewSet)
@@ -27,6 +27,7 @@ router.register("system-settings", views.SystemSettingViewSet)
 urlpatterns = [
     path("", include(router.urls)),
     path("healthz/", views.healthz, name="api-healthz"),
+    path("auth/csrf/", views.auth_csrf, name="api-auth-csrf"),
     path("auth/login/", views.auth_login, name="api-auth-login"),
     path("auth/logout/", views.auth_logout, name="api-auth-logout"),
     path("auth/me/", views.auth_me, name="api-auth-me"),
@@ -138,6 +139,26 @@ urlpatterns = [
         views.desktop_job_approve_lyrics,
         name="api-desktop-job-approve-lyrics",
     ),
+    path(
+        "desktop-jobs/<int:job_id>/recover-chatgpt-output/",
+        views.desktop_job_recover_chatgpt_output,
+        name="api-desktop-job-recover-chatgpt",
+    ),
+    path(
+        "music-generations/<int:generation_id>/register-audio/",
+        views.music_generation_register_audio,
+        name="api-music-generation-register-audio",
+    ),
+    path(
+        "projects/<int:project_id>/audio-handoff/",
+        views.project_audio_to_video_handoff,
+        name="api-project-audio-handoff",
+    ),
+    path(
+        "desktop-jobs/<int:job_id>/complete-with-approved/",
+        views.desktop_job_complete_with_approved,
+        name="api-desktop-job-complete-approved",
+    ),
     path("health/", views.system_health, name="api-health"),
     path("providers/health/", health_views.providers_health_summary, name="api-providers-health"),
     path("providers/readiness/", health_views.providers_readiness_dashboard, name="api-providers-readiness"),
@@ -171,6 +192,22 @@ urlpatterns = [
     path("youtube/connect/", views.youtube_connect, name="api-yt-connect"),
     path("youtube/oauth-callback/", views.youtube_oauth_callback, name="api-yt-callback"),
     path("youtube/disconnect/", views.youtube_disconnect, name="api-yt-disconnect"),
+    path("youtube/channels/", channel_views.youtube_channels_list, name="api-yt-channels"),
+    path("youtube/channels/<int:channel_id>/disconnect/", channel_views.youtube_channel_disconnect, name="api-yt-channel-disconnect"),
+    path("projects/<int:project_id>/publish/prepare/", channel_views.publish_prepare_boundary, name="api-publish-prepare"),
+    path("projects/<int:project_id>/publish/confirm/", channel_views.publish_confirm_boundary, name="api-publish-confirm"),
+    path("publishing/jobs/", publishing_views.publishing_jobs_list, name="api-publishing-jobs-list"),
+    path("publishing/jobs/<int:job_id>/", publishing_views.publishing_job_detail, name="api-publishing-job-detail"),
+    path("publishing/jobs/<int:job_id>/progress/", publishing_views.publishing_job_progress, name="api-publishing-job-progress"),
+    path("publishing/jobs/<int:job_id>/events/", publishing_views.publishing_job_events, name="api-publishing-job-events"),
+    path("publishing/simulation-status/", publishing_views.publishing_simulation_status, name="api-publishing-simulation-status"),
+    path("publishing/reconciliation-status/", publishing_views.publishing_reconciliation_status, name="api-publishing-reconciliation-status"),
+    path("publishing/console/options/", publishing_console_views.publishing_console_options, name="api-publishing-console-options"),
+    path("publishing/console/preflight/", publishing_console_views.publishing_console_preflight, name="api-publishing-console-preflight"),
+    path("publishing/console/prepare/", publishing_console_views.publishing_console_prepare, name="api-publishing-console-prepare"),
+    path("publishing/console/<int:job_id>/review/", publishing_console_views.publishing_console_review, name="api-publishing-console-review"),
+    path("publishing/console/<int:job_id>/confirm/", publishing_console_views.publishing_console_confirm, name="api-publishing-console-confirm"),
+    path("publishing/console/<int:job_id>/cancel/", publishing_console_views.publishing_console_cancel, name="api-publishing-console-cancel"),
     path("analytics/overview/", views.analytics_overview, name="api-analytics-overview"),
     path("analytics/channel/", views.analytics_channel, name="api-analytics-channel"),
     path("analytics/videos/", views.analytics_videos, name="api-analytics-videos"),
@@ -183,4 +220,19 @@ urlpatterns = [
     path("analytics/sync/", views.analytics_sync, name="api-analytics-sync"),
     path("analytics/generate-insights/", views.analytics_generate_insights, name="api-analytics-gen-insights"),
     path("analytics/generate-recommendations/", views.analytics_generate_recommendations, name="api-analytics-gen-recs"),
+    path("projects/<int:project_id>/release/", release_views.release_package_detail_or_create, name="api-release-detail-create"),
+    path("projects/<int:project_id>/release/metadata/", release_views.release_package_update_metadata, name="api-release-update-metadata"),
+    path("projects/<int:project_id>/release/generate-creative/", release_views.release_package_generate_creative, name="api-release-generate-creative"),
+    path("projects/<int:project_id>/release/refresh-assets/", release_views.release_package_refresh_assets, name="api-release-refresh-assets"),
+    path("projects/<int:project_id>/release/thumbnails/generate/", release_views.release_thumbnail_generate, name="api-release-thumbnail-generate"),
+    path("projects/<int:project_id>/release/thumbnails/<int:thumb_id>/select/", release_views.release_thumbnail_select, name="api-release-thumbnail-select"),
+    path("projects/<int:project_id>/release/thumbnails/<int:thumb_id>/media/", release_views.release_thumbnail_media, name="api-release-thumbnail-media"),
+    path("projects/<int:project_id>/release/disclosure/", release_views.release_confirm_disclosure, name="api-release-confirm-disclosure"),
+    path("projects/<int:project_id>/release/status/", release_views.release_transition_status, name="api-release-transition-status"),
+    path("projects/<int:project_id>/release/authorize-publish/", release_views.release_authorize_publish, name="api-release-authorize-publish"),
+    path("media/library/", media_views.media_library_list, name="api-media-library"),
+    path("media/audio/<int:generation_id>/stream/", media_views.stream_audio_generation, name="api-media-audio-stream"),
+    path("media/audio/<int:generation_id>/waveform/", media_views.stream_audio_waveform, name="api-media-audio-waveform"),
+    path("media/video/<int:project_id>/<str:variant>/stream/", media_views.stream_project_video, name="api-media-video-stream"),
+    path("projects/<int:project_id>/workspace/", media_views.project_workspace_detail, name="api-project-workspace"),
 ]
