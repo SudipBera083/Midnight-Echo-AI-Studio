@@ -292,6 +292,9 @@ class VideoStoryboard(TimestampedModel):
     total_duration_seconds = models.FloatField(default=0.0)
     storyboard_file_path = models.CharField(max_length=500, blank=True, default="")
     is_approved = models.BooleanField(default=False)
+    approved_by = models.CharField(max_length=150, blank=True, default="")
+    approved_at = models.DateTimeField(null=True, blank=True)
+    approval_notes = models.TextField(blank=True, default="")
 
     class Meta:
         ordering = ["-created_at"]
@@ -577,21 +580,165 @@ class YouTubeVideo(TimestampedModel):
         ordering = ["-created_at"]
 
 
+class YouTubeChannelStatus(models.TextChoices):
+    CONNECTED = "connected", "Connected"
+    EXPIRED = "expired", "Expired"
+    REVOKED = "revoked", "Revoked"
+    DISCONNECTED = "disconnected", "Disconnected"
+
+
+class YouTubeChannelConnection(TimestampedModel):
+    """Channel-specific OAuth 2.0 connection with encrypted access & refresh tokens."""
+
+    owner = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="youtube_channels",
+    )
+    channel_id = models.CharField(max_length=64, unique=True, db_index=True)
+    channel_title = models.CharField(max_length=255, blank=True, default="")
+    channel_handle = models.CharField(max_length=128, blank=True, default="")
+    encrypted_access_token = models.TextField(blank=True, default="")
+    encrypted_refresh_token = models.TextField(blank=True, default="")
+    token_expires_at = models.DateTimeField(null=True, blank=True)
+    status = models.CharField(
+        max_length=32,
+        choices=YouTubeChannelStatus.choices,
+        default=YouTubeChannelStatus.DISCONNECTED,
+        db_index=True,
+    )
+    scopes = models.JSONField(default=list, blank=True)
+    encryption_key_version = models.PositiveIntegerField(default=1)
+    last_verified_at = models.DateTimeField(null=True, blank=True)
+    disconnected_at = models.DateTimeField(null=True, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    connected_by = models.CharField(max_length=150, blank=True, default="")
+
+    class Meta:
+        ordering = ["-updated_at", "-id"]
+
+    def __str__(self) -> str:
+        return f"{self.channel_title or self.channel_id} ({self.status})"
+
+
+class YouTubeOAuthState(TimestampedModel):
+    """Short-lived, single-use, user- and channel-bound OAuth 2.0 state token (SHA-256 hashed)."""
+
+    state_hash = models.CharField(max_length=64, unique=True, db_index=True)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="youtube_oauth_states",
+    )
+    channel_connection = models.ForeignKey(
+        YouTubeChannelConnection,
+        on_delete=models.CASCADE,
+        related_name="oauth_states",
+    )
+    session_key = models.CharField(max_length=64, blank=True, default="")
+    expires_at = models.DateTimeField(db_index=True)
+    consumed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        indexes = [
+            models.Index(fields=["user", "channel_connection", "expires_at"]),
+        ]
+
+
+class PublishingJobStatus(models.TextChoices):
+    """
+    PublishingJob execution lifecycle states:
+    - SIMULATED_COMPLETE: Internal simulation completed successfully; never implies external YouTube publication.
+    - PUBLICATION_UNKNOWN: External publication outcome cannot be verified (ambiguous response).
+    - PUBLISHED: Actual external YouTube publication verified via YouTubeVideo evidence.
+    """
+
+    PENDING_CONFIRMATION = "PENDING_CONFIRMATION", "Pending Confirmation"
+    QUEUED = "QUEUED", "Queued"
+    UPLOADING = "UPLOADING", "Uploading"
+    UPLOAD_PAUSED = "UPLOAD_PAUSED", "Upload Paused"
+    PROCESSING = "PROCESSING", "Processing"
+    PUBLICATION_SCHEDULED = "PUBLICATION_SCHEDULED", "Publication Scheduled"
+    PUBLISHED = "PUBLISHED", "Published"
+    SIMULATED_COMPLETE = "simulated_complete", "Simulated Complete"
+    FAILED = "FAILED", "Failed"
+    CANCELLED = "CANCELLED", "Cancelled"
+    PUBLICATION_UNKNOWN = "PUBLICATION_UNKNOWN", "Publication Unknown"
+
+
+ACTIVE_PUBLISHING_JOB_STATUSES = (
+    PublishingJobStatus.PENDING_CONFIRMATION,
+    PublishingJobStatus.QUEUED,
+    PublishingJobStatus.UPLOADING,
+    PublishingJobStatus.UPLOAD_PAUSED,
+    PublishingJobStatus.PROCESSING,
+    PublishingJobStatus.PUBLICATION_SCHEDULED,
+)
+
+
 class PublishingJob(TimestampedModel):
     project = models.ForeignKey(ProductionProject, on_delete=models.CASCADE, related_name="publishing_jobs")
-    video_generation = models.ForeignKey(VideoGeneration, on_delete=models.PROTECT, related_name="publishing_jobs")
-    thumbnail = models.ForeignKey(Thumbnail, on_delete=models.PROTECT, related_name="publishing_jobs")
-    seo_data = models.ForeignKey(SEOData, on_delete=models.PROTECT, related_name="publishing_jobs")
+    release_package = models.ForeignKey(
+        "YouTubeReleasePackage",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="publishing_jobs",
+    )
+    channel_connection = models.ForeignKey(
+        YouTubeChannelConnection,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="publishing_jobs",
+    )
+    video_generation = models.ForeignKey(
+        VideoGeneration, on_delete=models.PROTECT, null=True, blank=True, related_name="publishing_jobs"
+    )
+    thumbnail = models.ForeignKey(
+        Thumbnail, on_delete=models.PROTECT, null=True, blank=True, related_name="publishing_jobs"
+    )
+    seo_data = models.ForeignKey(
+        SEOData, on_delete=models.PROTECT, null=True, blank=True, related_name="publishing_jobs"
+    )
     youtube_video = models.ForeignKey(
         YouTubeVideo, on_delete=models.SET_NULL, null=True, blank=True, related_name="publishing_jobs"
     )
     visibility = models.CharField(max_length=20, default="private")
     scheduled_for = models.DateTimeField(null=True, blank=True)
+    actual_published_at = models.DateTimeField(null=True, blank=True)
+    simulation_completed_at = models.DateTimeField(null=True, blank=True)
     publication_timezone = models.CharField(max_length=64, default="UTC")
     status = models.CharField(max_length=32, choices=ExecutionStatus.choices, default=ExecutionStatus.PENDING)
+    publishing_status = models.CharField(
+        max_length=32,
+        choices=PublishingJobStatus.choices,
+        default=PublishingJobStatus.PENDING_CONFIRMATION,
+        db_index=True,
+    )
+    initiating_operator = models.CharField(max_length=150, blank=True, default="")
+    final_confirmation_operator = models.CharField(max_length=150, blank=True, default="")
+    final_confirmed_at = models.DateTimeField(null=True, blank=True)
+    confirmation_note = models.TextField(blank=True, default="")
+    confirmation_snapshot = models.JSONField(default=dict, blank=True)
     upload_progress = models.PositiveIntegerField(default=0)
+    bytes_uploaded = models.BigIntegerField(default=0)
+    total_bytes = models.BigIntegerField(default=0)
+    chunk_size_bytes = models.PositiveIntegerField(default=5 * 1024 * 1024)
+    last_confirmed_offset = models.BigIntegerField(default=0)
     upload_attempts = models.PositiveIntegerField(default=0)
+    retry_count = models.PositiveIntegerField(default=0)
+    upload_session_id = models.CharField(max_length=128, blank=True, default="")
+    session_expires_at = models.DateTimeField(null=True, blank=True)
     resumable_upload_uri = models.TextField(blank=True, default="")
+    external_video_id = models.CharField(max_length=64, blank=True, default="")
+    provider_mode = models.CharField(max_length=32, default="simulation")
+    is_simulated = models.BooleanField(default=True)
+    current_stage = models.CharField(max_length=64, blank=True, default="")
+    error_classification = models.CharField(max_length=32, blank=True, default="")
+    next_retry_at = models.DateTimeField(null=True, blank=True)
+    reconciled_at = models.DateTimeField(null=True, blank=True)
     is_approved = models.BooleanField(default=False)
     approved_by = models.CharField(max_length=150, blank=True, default="")
     approved_at = models.DateTimeField(null=True, blank=True)
@@ -601,6 +748,40 @@ class PublishingJob(TimestampedModel):
 
     class Meta:
         ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["publishing_status", "updated_at"]),
+            models.Index(fields=["release_package", "created_at"]),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["release_package", "channel_connection"],
+                condition=models.Q(
+                    release_package__isnull=False,
+                    channel_connection__isnull=False,
+                    publishing_status__in=ACTIVE_PUBLISHING_JOB_STATUSES,
+                ),
+                name="uniq_active_publishing_job_per_release_channel",
+            )
+        ]
+
+
+class PublishingJobEvent(TimestampedModel):
+    """Immutable audit and state-transition event log for PublishingJob."""
+
+    job = models.ForeignKey(
+        PublishingJob, on_delete=models.CASCADE, related_name="events"
+    )
+    event_type = models.CharField(max_length=64, db_index=True)
+    previous_status = models.CharField(max_length=32, blank=True, default="")
+    new_status = models.CharField(max_length=32, blank=True, default="")
+    actor = models.CharField(max_length=150, blank=True, default="system")
+    details = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        indexes = [
+            models.Index(fields=["job", "created_at"]),
+        ]
 
 
 class AnalyticsSnapshot(TimestampedModel):
@@ -932,3 +1113,104 @@ class MonitoringAlert(TimestampedModel):
 
     class Meta:
         ordering = ["-created_at"]
+
+
+class ReleasePackageStatus(models.TextChoices):
+    DRAFT = "draft", "Draft"
+    READY_FOR_REVIEW = "ready_for_review", "Ready for Review"
+    APPROVED = "approved", "Approved"
+    PUBLISH_AUTHORIZED = "publish_authorized", "Publish Authorized"
+    UPLOADING = "uploading", "Uploading"
+    PUBLISHED = "published", "Published"
+    PUBLICATION_UNKNOWN = "publication_unknown", "Publication Unknown"
+
+
+class YouTubeReleasePackage(TimestampedModel):
+    """Non-destructive YouTube Release Studio package linked to a ProductionProject."""
+
+    project = models.OneToOneField(
+        ProductionProject, on_delete=models.CASCADE, related_name="youtube_release"
+    )
+    music_generation = models.ForeignKey(
+        MusicGeneration, on_delete=models.SET_NULL, null=True, blank=True, related_name="release_packages"
+    )
+    audio_validation = models.ForeignKey(
+        AudioValidation, on_delete=models.SET_NULL, null=True, blank=True, related_name="release_packages"
+    )
+    storyboard = models.ForeignKey(
+        VideoStoryboard, on_delete=models.SET_NULL, null=True, blank=True, related_name="release_packages"
+    )
+    video_generation = models.ForeignKey(
+        VideoGeneration, on_delete=models.SET_NULL, null=True, blank=True, related_name="release_packages"
+    )
+    video_master_path = models.CharField(max_length=500, blank=True, default="")
+    video_master_label = models.CharField(max_length=120, blank=True, default="")
+    video_master_metrics = models.JSONField(default=dict, blank=True)
+    selected_thumbnail = models.ForeignKey(
+        Thumbnail, on_delete=models.SET_NULL, null=True, blank=True, related_name="release_packages"
+    )
+    seo_data = models.ForeignKey(
+        SEOData, on_delete=models.SET_NULL, null=True, blank=True, related_name="release_packages"
+    )
+    status = models.CharField(
+        max_length=32, choices=ReleasePackageStatus.choices, default=ReleasePackageStatus.DRAFT, db_index=True
+    )
+    version_number = models.PositiveIntegerField(default=1)
+    youtube_title = models.CharField(max_length=100, blank=True, default="")
+    title_options = models.JSONField(default=list, blank=True)
+    description = models.TextField(blank=True, default="")
+    tags = models.JSONField(default=list, blank=True)
+    hashtags = models.JSONField(default=list, blank=True)
+    pinned_comment = models.TextField(blank=True, default="")
+    community_post = models.TextField(blank=True, default="")
+    shorts_title = models.CharField(max_length=100, blank=True, default="")
+    shorts_description = models.TextField(blank=True, default="")
+    thumbnail_concepts = models.JSONField(default=list, blank=True)
+    thumbnail_prompt = models.TextField(blank=True, default="")
+    ai_disclosure_required = models.BooleanField(default=True)
+    ai_disclosure_confirmed = models.BooleanField(default=False)
+    ai_disclosure_text = models.TextField(blank=True, default="")
+    ai_disclosure_confirmed_by = models.CharField(max_length=150, blank=True, default="")
+    ai_disclosure_confirmed_at = models.DateTimeField(null=True, blank=True)
+    readiness_score = models.FloatField(default=0.0)
+    checklist = models.JSONField(default=list, blank=True)
+    missing_requirements = models.JSONField(default=list, blank=True)
+    approved_by = models.CharField(max_length=150, blank=True, default="")
+    approved_at = models.DateTimeField(null=True, blank=True)
+    approval_notes = models.TextField(blank=True, default="")
+    published_authorized_by = models.CharField(max_length=150, blank=True, default="")
+    published_authorized_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-updated_at"]
+
+
+class YouTubeReleaseVersion(TimestampedModel):
+    """Immutable revision snapshot for YouTubeReleasePackage."""
+
+    release_package = models.ForeignKey(
+        YouTubeReleasePackage, on_delete=models.CASCADE, related_name="versions"
+    )
+    version_number = models.PositiveIntegerField()
+    source = models.CharField(max_length=64, default="manual")
+    snapshot = models.JSONField(default=dict)
+    created_by = models.CharField(max_length=150, blank=True, default="")
+    change_note = models.CharField(max_length=255, blank=True, default="")
+
+    class Meta:
+        unique_together = ("release_package", "version_number")
+        ordering = ["-version_number"]
+
+
+class YouTubeReleaseAuditLog(TimestampedModel):
+    """Audit trail for all YouTube Release Studio state, metadata, and approval actions."""
+
+    release_package = models.ForeignKey(
+        YouTubeReleasePackage, on_delete=models.CASCADE, related_name="audit_logs"
+    )
+    action = models.CharField(max_length=64, db_index=True)
+    actor = models.CharField(max_length=150, blank=True, default="")
+    details = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]

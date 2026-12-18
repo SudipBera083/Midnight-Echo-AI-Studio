@@ -133,7 +133,12 @@ def check_prerequisite_gate(project: ProductionProject, target_stage: str) -> tu
     return True, ""
 
 
-def can_transition(project: ProductionProject, target_state: str) -> tuple[bool, str]:
+def can_transition(
+    project: ProductionProject,
+    target_state: str,
+    *,
+    allow_desktop_audio_handoff: bool = False,
+) -> tuple[bool, str]:
     """Validate whether project can transition from current_state to target_state."""
     current = project.current_state
 
@@ -157,6 +162,18 @@ def can_transition(project: ProductionProject, target_state: str) -> tuple[bool,
         gate_ok, reason = check_prerequisite_gate(project, target_state)
         return gate_ok, reason
 
+    # Narrowly scoped Desktop FULL_SONG_LOOP Audio-to-Video Handoff: IDEA_RESEARCH -> VIDEO_STORYBOARD
+    if (
+        allow_desktop_audio_handoff
+        and current == PipelineState.IDEA_RESEARCH
+        and target_state == PipelineState.VIDEO_STORYBOARD
+    ):
+        if not project.desktop_jobs.filter(job_type="FULL_SONG_LOOP").exists():
+            return False, "A FULL_SONG_LOOP DesktopAutomationJob is required for audio-to-video handoff."
+        if not project.lyrics_versions.filter(is_approved=True).exists():
+            return False, "An approved LyricsVersion is required before video storyboard handoff."
+        return check_prerequisite_gate(project, PipelineState.VIDEO_STORYBOARD)
+
     # Normal forward progression
     expected_next = get_next_stage(current)
     if target_state != expected_next:
@@ -170,10 +187,16 @@ def transition_project(
     project: ProductionProject,
     target_state: str,
     error_message: str = "",
+    *,
+    allow_desktop_audio_handoff: bool = False,
 ) -> ProductionProject:
     """Atomically transition a ProductionProject to target_state with gate checks."""
     locked = ProductionProject.objects.select_for_update().get(pk=project.pk)
-    allowed, reason = can_transition(locked, target_state)
+    allowed, reason = can_transition(
+        locked,
+        target_state,
+        allow_desktop_audio_handoff=allow_desktop_audio_handoff,
+    )
     if not allowed:
         if "required" in reason.lower():
             raise PrerequisiteGateError(reason)
