@@ -1,35 +1,146 @@
 # Midnight Echo AI Studio
 
-Autonomous AI-Powered YouTube Music Production Platform.
+AI-assisted music production, video assembly, and human-controlled YouTube publishing automation platform.
 
-## Phase 1 Foundation
+> **Publishing Safety Notice:** Real YouTube publishing is **disabled by default** (`YOUTUBE_PUBLISHING_ENABLED = False`, `YOUTUBE_UPLOAD_PROVIDER = "simulation"`). Google OAuth is not externally connected, and production deployment has not yet been performed.
 
-Midnight Echo AI Studio automates the end-to-end YouTube music production lifecycle—from YouTube trend research and multilingual songwriting to audio/video validation, thumbnail/SEO generation, scheduled publishing, and analytics feedback.
+---
 
-### What Is Implemented (Phase 1 & Phase 2)
+## Implemented Capabilities
 
-- **Phase 1 Foundation**: Django 6.1.3 + DRF + Celery + Redis, 19-model SQLite/PostgreSQL schema, organized `media/` storage, secret-redacting logging, 18-stage state machine, and 14-page React + TypeScript + Tailwind CSS dashboard.
-- **Phase 2 Creative Intelligence Engine**:
-  - **YouTube Research Agent (`YouTubeResearchAgent`)**: Quota-aware YouTube Data API v3 search, video/channel/comment analysis, keyword extraction, and `ResearchReport` persistence.
-  - **Gemini Creative Director (`CreativeDirectorAgent`)**: Generates, validates, scores, and ranks 10 original `SongIdea` concepts in JSON.
-  - **Qwen3 Lyrics Writer (`LyricsWriterAgent`)**: Multilingual (`Hindi`, `Bengali`, `English`, `Sanskrit`) structured songwriting with version history in `LyricsVersion`.
-  - **Independent Lyrics Critic (`LyricsCriticAgent`)**: 100-point rubric evaluation (`>= 85` threshold) with up to 3 automatic revision loops persisted in `LyricsValidation`.
-- **Phase 3 Music Production & Audio Intelligence**:
-  - **Google Lyria Provider (`LyriaMusicProvider`)**: Stateless Interactions API (`store=False`) supporting `lyria-3-pro-preview` and `lyria-3-clip-preview`.
-  - **Music Production Agent (`MusicProductionAgent`)**: 23-field music direction, verbatim-lyrics Lyria prompt, idempotency keys, and versioned storage in `media/audio/<project_id>/<generation_id>/`.
-  - **Audio Validation & Approval (`AudioValidationAgent`)**: Objective technical validation (peak/RMS dB, clipping %, silence %, duration, corrupt file checks), protected audio streaming, and manual approval gate.
-- **Phase 4 Cinematic Video Production Engine**:
-  - **Google Veo Provider (`VeoVideoProvider`) & `GeminiImageProvider`**: Async `models.generate_videos` + `operations.get` polling and optional reference-image generation.
-  - **Song Analysis, Video Creative Director & Storyboard (`VideoDirectorAgent`)**: 13-field song analysis, 16-field visual direction, and scene-by-scene `VideoStoryboard` covering the full approved audio duration.
-  - **Scene Generation, Assembly & Validation (`VideoProductionAgent`, `VideoAssemblyAgent`, `VideoValidationAgent`)**: Independent scene generation/retry, FFmpeg 16:9 & 9:16 assembly preserving approved audio, and FFprobe/FFmpeg validation + manual approval gate.
-- **Phase 5 Thumbnail, SEO & YouTube Publishing Engine**:
-  - **Thumbnail Studio (`ThumbnailAgent`, `ThumbnailValidationAgent`)**: Multi-concept 16:9 thumbnail generation and Pillow 1280x720 validation.
-  - **SEO Studio (`SEOAgent`, `validate_seo_data`)**: 15-field Gemini SEO generation and YouTube limit/language compliance validation.
-  - **Publishing (`YouTubeOAuthManager`, `YouTubePublisher`, `PublishingAgent`)**: Fernet-encrypted OAuth 2.0, resumable upload, UTC scheduling, `private` default, and manual approval gate.
-- **Phase 6 YouTube Analytics & Autonomous Production Intelligence**:
-  - **YouTube Analytics v2 (`YouTubeAnalyticsProvider`)**: Channel daily, video, traffic-source, geography, and audience retention queries with incremental `yt-analytics.readonly` OAuth scope.
-  - **Analytics Intelligence (`AnalyticsAgent`)**: Shorts vs Long-form classification, age-normalized 5-axis scoring, daily Celery Beat sync, advisory insights, and `YouTubeAnalyticsPage`.
+- **Creative Research & Lyrics Development:** YouTube trend research, Gemini-powered concept scoring, multilingual lyrics generation, and 100-point rubric evaluation with revision history.
+- **Music Production & Audio Validation:** Lyria-based music generation, technical audio validation (peak/RMS dB, clipping, silence, duration), protected audio streaming, and explicit human approval gates.
+- **Video Production & Assembly:** Storyboard generation, Veo/image scene generation, FFmpeg video assembly, and media integrity verification.
+- **Desktop Automation Agent:** Playwright/browser automation for ChatGPT & Gemini workflows with human-feedback pause/resume (`desktop_agent/`).
+- **Creative Workspace & Release Studio:** Versioned `YouTubeReleasePackage` management, thumbnail validation, SEO metadata, AI disclosure confirmation, and immutable audit logs.
+- **Human-Controlled Publishing Console & Monitor:** Two-stage release preparation (`PENDING_CONFIRMATION`) and explicit operator confirmation (`QUEUED`) with immutable `confirmation_snapshot`, deterministic idempotency keys, and live progress/event monitoring.
+- **Resumable Upload Engine & Reconciliation:** `BaseYouTubeUploadProvider` abstraction with `SimulatedYouTubeUploadProvider` (default) and protocol-compliant `RealYouTubeUploadProvider` (gated), 256 KB-aligned chunking, authoritative offset reconciliation, and Celery Beat periodic reconciliation (`studio.publish_reconcile`).
 
-## Quick Start
+---
 
-See [ENVIRONMENT_SETUP.md](./ENVIRONMENT_SETUP.md) for full setup instructions.
+## Technology Stack (Verified)
+
+| Layer | Technologies |
+|---|---|
+| **Backend** | Python `3.12+` (Docker) / `3.13` (local), Django `6.1.3`, Django REST Framework `3.18.3`, Celery `5.7.0`, Redis `8.2.0` (`redis-py`), `cryptography` `50.0.2` (`MultiFernet`), `google-genai` `3.3.0`, `google-api-python-client` `2.204.0` |
+| **Database & Cache** | PostgreSQL (staging/production), SQLite (local/CI tests), Redis (broker, cache, distributed locks) |
+| **Frontend** | React `19.3.1`, TypeScript `~7.0.2`, Vite `6.4.6`, Tailwind CSS `4.3.5`, Vitest `3.2.7`, `oxlint` `1.94.0` |
+| **Automation & Infra** | Docker & Docker Compose (`web`, `worker`, `beat`, `frontend`, `db`, `redis`), Nginx `1.27-alpine`, FFmpeg |
+
+---
+
+## Architecture Overview
+
+```mermaid
+flowchart LR
+    UI["React SPA\n(Command Center, Release Studio,\nPublishing Console & Monitor)"] --> API["Django / DRF API\n(Auth, RBAC, Preflight,\nTwo-Stage Confirmation)"]
+    API --> DB[("PostgreSQL\n(Projects, Releases,\nPublishingJob, Audit Logs)")]
+    API --> Redis[("Redis\n(Celery Broker & Cache Locks)")]
+    Redis --> Worker["Celery Worker & Beat\n(publish_initiate, upload_chunks,\nverify_processing, publish_reconcile)"]
+    Worker --> Provider{"BaseYouTubeUploadProvider\nYOUTUBE_PUBLISHING_ENABLED=False"}
+    Provider -->|"Default: simulation"| Sim["SimulatedYouTubeUploadProvider\n(SIMULATED_COMPLETE)"]
+    Provider -->|"Gated: youtube_v3\n(Blocked unless enabled)"| Real["RealYouTubeUploadProvider\n(YouTube Data API v3)"]
+    DA["Desktop Agent\n(desktop_agent/)"] --> API
+```
+
+For full module-level details, see [System Architecture Overview](docs/architecture/SYSTEM_ARCHITECTURE_OVERVIEW.md).
+
+---
+
+## Local Setup
+
+### 1. Environment Configuration (Safe Placeholders)
+Copy the example environment templates and populate local/test values only (never commit `.env` files):
+
+```bash
+cp core/.env.example core/.env
+cp .env.staging.example .env.staging
+```
+
+Required safety defaults for local/staging:
+- `YOUTUBE_PUBLISHING_ENABLED=False`
+- `YOUTUBE_UPLOAD_PROVIDER=simulation`
+- `REQUIRE_DEDICATED_YOUTUBE_ENCRYPTION_KEY=True`
+
+### 2. Backend Setup
+```bash
+cd core
+python -m venv venv
+# Activate venv, then:
+pip install -r requirements.txt
+python manage.py migrate
+python manage.py runserver
+```
+
+### 3. Frontend Setup
+```bash
+cd frontend
+npm ci
+npm run dev
+```
+
+### 4. Docker Staging Setup
+```bash
+docker compose --env-file .env.staging -f docker-compose.staging.yml up -d --build
+```
+
+---
+
+## Testing
+
+### Backend
+```bash
+cd core
+python manage.py check
+python manage.py makemigrations --check --dry-run
+pytest -v
+```
+
+### Frontend
+```bash
+cd frontend
+npm run lint
+npm run build
+npm test -- --run
+```
+
+---
+
+## Security & YouTube Publishing Architecture
+
+- **Channel-Specific OAuth Isolation:** Tokens are bound per `YouTubeChannelConnection`, encrypted with `MultiFernet` using dedicated keys (`REQUIRE_DEDICATED_YOUTUBE_ENCRYPTION_KEY=True`, no `SECRET_KEY` fallback), and guarded by expiring, single-use, user- and channel-bound `YouTubeOAuthState`.
+- **Two-Stage Human Authorization:** Release approval (`APPROVED`) and publish authorization (`PUBLISH_AUTHORIZED`) never start an upload. Operators must prepare (`PENDING_CONFIRMATION`) and explicitly confirm (`QUEUED`) via an authenticated, CSRF-protected endpoint that persists an immutable `confirmation_snapshot`.
+- **Simulation vs. Real Boundary:** `SIMULATED_COMPLETE` never creates `YouTubeVideo` records or marks releases `PUBLISHED`. `PUBLICATION_UNKNOWN` is never promoted without verified external evidence.
+- **Emergency Shutdown:** Setting `YOUTUBE_PUBLISHING_ENABLED=False` fails closed on new real initiations while preserving active `PublishingJob` offsets and `YouTubeVideo` evidence for safe reconciliation.
+
+See [SECURITY.md](SECURITY.md) and [docs/security/](docs/security/).
+
+---
+
+## Current Limitations & External Blockers
+
+- **Google Cloud OAuth Verification:** Not yet configured or verified externally.
+- **Production Infrastructure:** Production host, domain, DNS, TLS certificates, and production secrets are not yet provisioned.
+- **Real Publishing Status:** `RealYouTubeUploadProvider` is implemented and mock-tested against `BaseHttpTransport`, but real YouTube uploads remain disabled by default.
+
+---
+
+## Roadmap
+
+1. Repository cleanup, documentation organization, and CI hardening (Phase G.2).
+2. Production host, DNS, TLS, and secret provisioning ([Activation Runbook](docs/deployment/YOUTUBE_PRODUCTION_ACTIVATION_RUNBOOK.md)).
+3. Google Cloud OAuth consent verification and single-channel connection.
+4. Explicit owner sign-off for controlled real-provider enablement.
+
+---
+
+## Screenshots
+
+- Tracked hero asset: `frontend/src/assets/hero.png`.
+- Live application screenshots (Command Center, Release Studio, Publishing Console, Publishing Monitor) will be added after capturing sanitized synthetic-data views in staging.
+
+---
+
+## License
+
+All rights reserved. No open-source license has been selected for this repository yet.

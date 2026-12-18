@@ -1,18 +1,112 @@
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 
 class ProviderError(Exception):
-    """Base exception for AI provider failures."""
+    """Base exception for AI provider failures with structured metadata."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "provider_error",
+        provider: str = "",
+        retryable: bool = False,
+        http_status: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.provider = provider
+        self.retryable = retryable
+        self.http_status = http_status
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "error_type": self.__class__.__name__,
+            "code": self.code,
+            "provider": self.provider,
+            "retryable": self.retryable,
+            "http_status": self.http_status,
+            "message": self.message,
+        }
 
 
 class ProviderQuotaError(ProviderError):
     """Raised when a free-tier quota or rate limit is exhausted."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "rate_limit_or_quota_exhausted",
+        provider: str = "",
+        retryable: bool = False,
+        http_status: int | None = 429,
+    ) -> None:
+        super().__init__(
+            message,
+            code=code,
+            provider=provider,
+            retryable=retryable,
+            http_status=http_status,
+        )
+
 
 class ProviderUnavailableError(ProviderError):
-    """Raised when a provider endpoint or dependency is unreachable."""
+    """Raised when a provider endpoint, credential, or dependency is unavailable."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "provider_unavailable",
+        provider: str = "",
+        retryable: bool = True,
+        http_status: int | None = 503,
+    ) -> None:
+        super().__init__(
+            message,
+            code=code,
+            provider=provider,
+            retryable=retryable,
+            http_status=http_status,
+        )
+
+
+class ProviderTimeoutError(ProviderUnavailableError):
+    """Raised when a provider request exceeds its configured timeout."""
+
+    def __init__(self, message: str, *, provider: str = "") -> None:
+        super().__init__(
+            message,
+            code="provider_timeout",
+            provider=provider,
+            retryable=True,
+            http_status=504,
+        )
+
+
+@dataclass(frozen=True)
+class ProviderCapability:
+    """Declarative capability and cost metadata for an AI or media provider."""
+
+    provider_id: str
+    display_name: str
+    category: str  # llm | music | video | image | media_tool
+    execution_mode: str  # local | free_tier | paid
+    is_local: bool
+    is_free_tier: bool
+    requires_billing: bool
+    env_vars: tuple[str, ...]
+    enable_flag: str | None = None
+    default_model: str = ""
+    supports_timeout: bool = True
+    supports_retries: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass

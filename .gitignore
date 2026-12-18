@@ -11,18 +11,35 @@ env/
 .env
 .env.*
 !.env.example
+!.env.staging.example
 *client_secret*.json
 *credentials*.json
 *.pem
 *.key
+*.crt
+certs/
+ssl/
+*.key
 
-# SQLite Databases
+# SQLite Databases & Database Dumps / Backups
 *.sqlite3
 *.db
+*.dump
+*.sql
+*.sql.gz
+*.bak
+*.tar.gz
+backups/
+db_backups/
 
 # Local Media & Generated Artifacts
 media/
+core/media/
 staticfiles/
+desktop_agent/data/
+desktop_agent/downloads/
+desktop_agent/logs/
+desktop_agent/venv/
 
 # Node / Frontend
 node_modules/

@@ -1,0 +1,14 @@
+# G.8.2 Backend Test Modernization Report
+
+**Scope:** Modernized the `8` pre-E.7.60 legacy test assertions across `4` files without weakening any E.7.60/E.7.61 security control or skipping any test.
+
+| Test File | Test Method | Legacy Expectation | Modernized E.7.60+ Security Contract |
+|---|---|---|---|
+| `test_e2e_publishing.py` | `test_oauth_token_encryption_and_scope_validation` | Global `save_encrypted_tokens()` | Verifies `save_encrypted_tokens()` fails closed (`ProviderUnavailableError`), then tests `YouTubeChannelConnection` + `store_channel_tokens` with dedicated Fernet key + `analytics_authorized=False`. |
+| `test_phase5.py` | `test_encrypted_oauth_token_storage_and_state_validation` | Global `save_encrypted_tokens()` & global `get_connection_status()` | Verifies `save_encrypted_tokens()` fails closed, then tests channel-bound `store_channel_tokens`, `load_channel_tokens`, `get_connection_status(channel_conn=...)` (no token leak), and invalid state rejection. |
+| `test_phase5.py` | `test_publishing_approval_gate_resumable_upload_and_duplicate_prevention` | `MagicMock(spec=YouTubePublisher)` | Asserts `YouTubePublisher(channel_conn=None)._service()` fails closed without a channel, and mocks `PublishingAgent` publisher to preserve approval gate & `idempotent_replay` coverage. |
+| `test_phase6.py` | `test_oauth_scope_upgrade_preserves_existing_refresh_token` | Global `save_encrypted_tokens()` & `SystemSetting` state | Uses `YouTubeChannelConnection`, `YouTubeOAuthState`, and `exchange_channel_code` to verify refresh-token preservation and scope upgrade (`analytics_authorized=True`). |
+| `test_phase6.py` | `test_analytics_provider_permission_required_and_error_classification` | Global `save_encrypted_tokens()` | Uses injected `YouTubeOAuthManager` mock on `YouTubeAnalyticsProvider` to verify `permission_required` and `429` `quota_exceeded`. |
+| `test_phase9_4_youtube.py` | `test_invalid_and_expired_oauth_state_and_callback_rejected` | `400` on `/api/v1/youtube/oauth-callback/` | Asserts legacy `/api/v1/youtube/oauth-callback/` returns `501 Not Implemented` while retaining `YouTubeOAuthManager` invalid/expired state rejection checks. |
+| `test_phase9_4_youtube.py` | `test_token_redaction_and_readiness_never_expose_secrets` | Global `save_encrypted_tokens()` & `CONNECTED` readiness | Verifies `save_encrypted_tokens()` fails closed, tests channel-bound `store_channel_tokens`, and verifies `/api/v1/youtube/readiness/`, `/api/v1/youtube/channels/`, and `/api/v1/system-settings/` never leak secrets. |
+| `test_phase9_4_youtube.py` | `test_token_expiry_detection_and_refresh_failure` | Global `save_encrypted_tokens()` & `get_credentials()` | Uses `YouTubeChannelConnection` + `get_readiness_status(channel_conn=...)` (`EXPIRED`) and `get_channel_credentials(...)` redacted refresh failure (`ProviderError`). |

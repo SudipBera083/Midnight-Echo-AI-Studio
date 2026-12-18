@@ -1,5 +1,6 @@
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
@@ -197,6 +198,8 @@ class StoryboardAndSceneGenerationTests(TestCase):
 class VideoAssemblyValidationAndAPITests(TestCase):
     def setUp(self):
         self.client = APIClient()
+        self.operator = get_user_model().objects.create_user(username="p4_op", password="pw", is_staff=True)
+        self.client.force_authenticate(user=self.operator)
         self.project = ProductionProject.objects.create(
             title="Dawn Horizon",
             language="English",

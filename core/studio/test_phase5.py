@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone as dt_timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
 from PIL import Image
 from rest_framework.test import APIClient
@@ -162,6 +163,8 @@ class ThumbnailAndSEOTests(TestCase):
 class YouTubeOAuthAndPublishingTests(TestCase):
     def setUp(self):
         self.client = APIClient()
+        self.operator = get_user_model().objects.create_user(username="p5_op", password="pw", is_staff=True)
+        self.client.force_authenticate(user=self.operator)
         self.project = ProductionProject.objects.create(
             title="Starlight", language="English", current_state=PipelineState.FINAL_APPROVAL
         )
@@ -205,22 +208,49 @@ class YouTubeOAuthAndPublishingTests(TestCase):
         )
 
     def test_encrypted_oauth_token_storage_and_state_validation(self):
-        save_encrypted_tokens(
-            {"token": "ya29.secret_access_token", "refresh_token": "1//secret_refresh", "channel_title": "Midnight Echo"}
+        from django.contrib.auth.models import User
+        from django.test import override_settings
+        from ai_providers.base import ProviderUnavailableError
+        from studio.models import YouTubeChannelConnection, YouTubeChannelStatus
+
+        # Legacy global SystemSetting token storage must fail closed
+        with self.assertRaises(ProviderUnavailableError):
+            save_encrypted_tokens(
+                {"token": "ya29.secret_access_token", "refresh_token": "1//secret_refresh", "channel_title": "Midnight Echo"}
+            )
+
+        owner = User.objects.create_user(username="p5_yt_owner", password="pw")
+        channel = YouTubeChannelConnection.objects.create(
+            owner=owner,
+            channel_id="UC_P5_SEC",
+            channel_title="Midnight Echo",
+            status=YouTubeChannelStatus.DISCONNECTED,
         )
-        raw_setting = SystemSetting.objects.get(key=TOKEN_SETTING_KEY)
-        self.assertNotIn("ya29.secret_access_token", str(raw_setting.value))
-        loaded = load_encrypted_tokens()
-        self.assertEqual(loaded["token"], "ya29.secret_access_token")
+        from cryptography.fernet import Fernet
+        with override_settings(
+            YOUTUBE_TOKEN_ENCRYPTION_KEYS=Fernet.generate_key().decode(),
+            REQUIRE_DEDICATED_YOUTUBE_ENCRYPTION_KEY=True,
+        ):
+            mgr = YouTubeOAuthManager(client_secrets_file="")
+            mgr.store_channel_tokens(
+                channel,
+                access_token="ya29.secret_access_token",
+                refresh_token="1//secret_refresh",
+                scopes=["https://www.googleapis.com/auth/youtube.upload"],
+            )
+            channel.refresh_from_db()
+            self.assertNotIn("ya29.secret_access_token", channel.encrypted_access_token)
+            loaded = mgr.load_channel_tokens(channel, acting_user=owner)
+            self.assertEqual(loaded["access_token"], "ya29.secret_access_token")
 
-        mgr = YouTubeOAuthManager(client_secrets_file="")
-        status_data = mgr.get_connection_status()
-        self.assertTrue(status_data["connected"])
-        self.assertNotIn("token", status_data)
+            status_data = mgr.get_connection_status(channel_conn=channel)
+            self.assertTrue(status_data["connected"])
+            self.assertNotIn("token", status_data)
+            self.assertNotIn("access_token", status_data)
 
-        # Invalid state rejected
-        with self.assertRaises(ProviderError):
-            mgr.exchange_code(code="abc", state="bad-state")
+            # Invalid/legacy state rejected
+            with self.assertRaises(ProviderError):
+                mgr.exchange_code(code="abc", state="bad-state")
 
     def test_timezone_conversion_and_future_validation(self):
         future_local = (datetime.now(dt_timezone.utc) + timedelta(days=2)).strftime("%Y-%m-%dT18:30:00")
@@ -242,7 +272,12 @@ class YouTubeOAuthAndPublishingTests(TestCase):
         self.assertEqual(app_resp.data["visibility"], "private")
         job = PublishingJob.objects.get(pk=app_resp.data["id"])
 
-        mock_publisher = MagicMock(spec=YouTubePublisher)
+        # YouTubePublisher without a bound channel connection must fail closed
+        from ai_providers.base import ProviderUnavailableError
+        with self.assertRaises(ProviderUnavailableError):
+            YouTubePublisher(channel_conn=None)._service()
+
+        mock_publisher = MagicMock()
         mock_publisher.upload_video.return_value = {
             "youtube_video_id": "yt_vid_999",
             "youtube_url": "https://www.youtube.com/watch?v=yt_vid_999",

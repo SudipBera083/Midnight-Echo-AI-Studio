@@ -5,10 +5,265 @@ import App from './App';
 
 describe('Midnight Echo AI Studio Dashboard', () => {
   beforeEach(() => {
+    window.history.pushState({}, '', '/');
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
+        if (url.includes('/command-center/summary/')) {
+          return new Response(
+            JSON.stringify({
+              executive: {
+                total_projects: 1,
+                active_projects: 1,
+                completed_projects: 0,
+                failed_projects: 0,
+                waiting_for_user_projects: 0,
+                paused_projects: 0,
+                songs_generated: 1,
+                audio_validations_completed: 1,
+                videos_generated: 1,
+                thumbnails_generated: 1,
+                scheduled_uploads: 0,
+                published_videos: 0,
+              },
+              publishing: {
+                draft_videos: 1,
+                approved_videos: 0,
+                scheduled_videos: 0,
+                published_videos: 0,
+                failed_publishing_jobs: 0,
+                latest_publishing_activity: [],
+              },
+              analytics: {
+                metrics: {
+                  views: null,
+                  watch_time_minutes: null,
+                  subscribers_gained: null,
+                  likes: null,
+                  comments: null,
+                },
+                last_successful_sync_at: null,
+                top_videos: [],
+              },
+              provider_health: {
+                total: 1,
+                healthy: 1,
+                degraded: 0,
+                unavailable: 0,
+                not_configured: 0,
+                last_checked_at: new Date().toISOString(),
+                overall_status: 'HEALTHY',
+              },
+              pipeline_stages: ['IDEA_RESEARCH', 'LYRICS_GENERATION', 'PUBLISHED'],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes('/command-center/projects/')) {
+          return new Response(
+            JSON.stringify({
+              total: 1,
+              page: 1,
+              page_size: 20,
+              results: [
+                {
+                  id: 1,
+                  production_id: 'uuid-1234',
+                  title: 'Neon Monsoon',
+                  language: 'English',
+                  target_genre: 'Synthwave',
+                  creative_brief: '',
+                  current_state: 'IDEA_RESEARCH',
+                  previous_state: '',
+                  is_autonomous: false,
+                  manual_final_approval_required: true,
+                  final_approved: false,
+                  final_approved_at: null,
+                  error_message: '',
+                  created_at: new Date().toISOString(),
+                  updated_at: new Date().toISOString(),
+                  progress_percent: 10,
+                  publishing_status: 'NOT_STARTED',
+                  last_activity_at: new Date().toISOString(),
+                  stage_details: {},
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes('/command-center/approvals/')) {
+          return new Response(
+            JSON.stringify({
+              total_pending: 1,
+              lyrics_awaiting_approval: [
+                { id: 5, project_id: 1, project_title: 'Neon Monsoon', version: 1 },
+              ],
+              music_awaiting_approval: [],
+              video_awaiting_approval: [],
+              thumbnails_awaiting_selection: [],
+              seo_awaiting_approval: [],
+              publishing_awaiting_approval: [],
+              projects_waiting_for_user: [],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes('/command-center/assets/')) {
+          return new Response(
+            JSON.stringify({
+              counts: {
+                lyrics_versions: 1,
+                audio_files: 1,
+                storyboards: 0,
+                video_scenes: 0,
+                final_videos: 0,
+                thumbnails: 0,
+                seo_entries: 0,
+              },
+              assets: [
+                {
+                  asset_type: 'audio',
+                  id: 20,
+                  project_id: 1,
+                  project_title: 'Neon Monsoon',
+                  version: 1,
+                  status: 'COMPLETED',
+                  validation_status: 'PASSED',
+                  file_available: true,
+                  created_at: new Date().toISOString(),
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes('/command-center/activity/')) {
+          return new Response(
+            JSON.stringify({
+              activity: [
+                {
+                  event_type: 'AGENT_EXECUTION',
+                  title: 'lyrics_writer (LYRICS_GENERATION)',
+                  status: 'COMPLETED',
+                  project_id: 1,
+                  project_title: 'Neon Monsoon',
+                  detail: '',
+                  timestamp: new Date().toISOString(),
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes('/monitoring/summary/')) {
+          return new Response(
+            JSON.stringify({
+              overall_status: 'WARNING',
+              incidents: { open: 1, acknowledged: 0, resolved: 0, critical: 0, error: 1 },
+              executions: { active: 0, failed: 1, retry_exhausted: 0, stuck_stages: 0, pending_approvals: 1 },
+              system: {
+                database_available: true,
+                worker_status: 'HEALTHY',
+                workers: ['celery@local'],
+                beat_configured: true,
+                beat_schedules: ['periodic-system-monitoring'],
+              },
+              recent_alerts: [],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes('/monitoring/reliability/')) {
+          return new Response(
+            JSON.stringify({
+              total_executions: 2,
+              successful_executions: 1,
+              failed_executions: 1,
+              running_executions: 0,
+              retryable_failures: 1,
+              terminal_failures: 0,
+              average_execution_duration_seconds: 12.5,
+              success_rate_percent: 50.0,
+              stage_failure_rate_percent: 50.0,
+              retry_rate_percent: 50.0,
+              stuck_project_count: 0,
+              pending_approval_count: 1,
+              task_dispatch_failure_count: 0,
+              stage_reliability: [],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes('/monitoring/incidents/')) {
+          return new Response(
+            JSON.stringify({
+              total: 1,
+              page: 1,
+              page_size: 20,
+              results: [
+                {
+                  id: 1,
+                  incident_id: 'inc-uuid-1',
+                  fingerprint: 'TASK_FAILURE:1:MUSIC_GENERATION:music',
+                  project: 1,
+                  project_title: 'Neon Monsoon',
+                  stage: 'MUSIC_GENERATION',
+                  execution: 20,
+                  task_id: 'task-1',
+                  incident_type: 'TASK_FAILURE',
+                  severity: 'ERROR',
+                  status: 'OPEN',
+                  title: 'Music generation timeout',
+                  description: 'Timed out waiting for provider',
+                  sanitized_error: 'TimeoutError',
+                  detected_at: new Date().toISOString(),
+                  last_occurred_at: new Date().toISOString(),
+                  acknowledged_at: null,
+                  acknowledged_by: '',
+                  resolved_at: null,
+                  resolved_by: '',
+                  resolution_notes: '',
+                  occurrence_count: 1,
+                  metadata: {},
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes('/monitoring/executions/')) {
+          return new Response(
+            JSON.stringify({
+              total: 1,
+              page: 1,
+              page_size: 20,
+              results: [
+                {
+                  id: 20,
+                  project_id: 1,
+                  project_title: 'Neon Monsoon',
+                  agent_name: 'music_production',
+                  stage: 'MUSIC_GENERATION',
+                  status: 'FAILED',
+                  celery_task_id: 'task-1',
+                  started_at: new Date().toISOString(),
+                  completed_at: new Date().toISOString(),
+                  duration_seconds: 12.5,
+                  retry_count: 1,
+                  failure_category: 'RETRYABLE',
+                  error_summary: 'TimeoutError',
+                  created_at: new Date().toISOString(),
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes('/monitoring/projects/1/retry/')) {
+          return new Response(JSON.stringify({ success: true }), { status: 200 });
+        }
         if (url.includes('/overview/')) {
           if (url.includes('/lyrics-versions/')) {
           return new Response(
@@ -290,6 +545,46 @@ describe('Midnight Echo AI Studio Dashboard', () => {
         }
         if (url.includes('/analytics/content-comparison/')) {
           return new Response(JSON.stringify({ by_format: {}, by_language: {} }), { status: 200 });
+        }
+        if (url.includes('/providers/health/history/')) {
+          return new Response(JSON.stringify({ history: [] }), { status: 200 });
+        }
+        if (url.includes('/providers/health/')) {
+          return new Response(
+            JSON.stringify({
+              overall_status: 'DEGRADED',
+              summary: {
+                total: 1,
+                healthy: 1,
+                degraded: 0,
+                unavailable: 0,
+                not_configured: 0,
+                authentication_error: 0,
+                quota_exhausted: 0,
+                unknown: 0,
+              },
+              providers: [
+                {
+                  provider_id: 'database',
+                  provider_name: 'Database (SQLite / PostgreSQL)',
+                  category: 'infrastructure',
+                  status: 'HEALTHY',
+                  is_configured: true,
+                  is_reachable: true,
+                  is_authenticated: null,
+                  last_successful_check: new Date().toISOString(),
+                  last_attempted_check: new Date().toISOString(),
+                  latency_ms: 1.5,
+                  error_message: '',
+                  check_type: 'LIVE',
+                  remediation: '',
+                  metadata: {},
+                },
+              ],
+              checked_at: new Date().toISOString(),
+            }),
+            { status: 200 }
+          );
         }
         if (url.includes('/projects/')) {
           return new Response(
@@ -661,6 +956,46 @@ describe('Midnight Echo AI Studio Dashboard', () => {
         if (url.includes('/analytics/content-comparison/')) {
           return new Response(JSON.stringify({ by_format: {}, by_language: {} }), { status: 200 });
         }
+        if (url.includes('/providers/health/history/')) {
+          return new Response(JSON.stringify({ history: [] }), { status: 200 });
+        }
+        if (url.includes('/providers/health/')) {
+          return new Response(
+            JSON.stringify({
+              overall_status: 'DEGRADED',
+              summary: {
+                total: 1,
+                healthy: 1,
+                degraded: 0,
+                unavailable: 0,
+                not_configured: 0,
+                authentication_error: 0,
+                quota_exhausted: 0,
+                unknown: 0,
+              },
+              providers: [
+                {
+                  provider_id: 'database',
+                  provider_name: 'Database (SQLite / PostgreSQL)',
+                  category: 'infrastructure',
+                  status: 'HEALTHY',
+                  is_configured: true,
+                  is_reachable: true,
+                  is_authenticated: null,
+                  last_successful_check: new Date().toISOString(),
+                  last_attempted_check: new Date().toISOString(),
+                  latency_ms: 1.5,
+                  error_message: '',
+                  check_type: 'LIVE',
+                  remediation: '',
+                  metadata: {},
+                },
+              ],
+              checked_at: new Date().toISOString(),
+            }),
+            { status: 200 }
+          );
+        }
         if (url.includes('/projects/')) {
           return new Response(
             JSON.stringify({
@@ -737,7 +1072,7 @@ describe('Midnight Echo AI Studio Dashboard', () => {
     render(<App />);
     expect(screen.getAllByText(/Midnight Echo/i).length).toBeGreaterThan(0);
     await waitFor(() => {
-      expect(screen.getByText('Neon Monsoon')).toBeInTheDocument();
+      expect(screen.getAllByText('Neon Monsoon').length).toBeGreaterThan(0);
     });
     expect(screen.getByText('Agent Monitor')).toBeInTheDocument();
     expect(screen.getByText('Lyrics Studio')).toBeInTheDocument();
@@ -798,5 +1133,82 @@ describe('Midnight Echo AI Studio Dashboard', () => {
       expect(screen.getByText('Sync Analytics')).toBeInTheDocument();
     });
     expect(screen.getByText('Authorize Analytics Scope')).toBeInTheDocument();
+  });
+
+  it('navigates to Provider Health Center and renders live provider status', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByText('Provider Health'));
+    await waitFor(() => {
+      expect(screen.getByText('Database (SQLite / PostgreSQL)')).toBeInTheDocument();
+    });
+    expect(screen.getByText('Run All Checks')).toBeInTheDocument();
+    expect(screen.getByText(/Check: LIVE/)).toBeInTheDocument();
+  });
+
+  it('renders Production Command Center metrics, approvals, and asset availability', async () => {
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getAllByText('Neon Monsoon').length).toBeGreaterThan(0);
+    });
+    expect(screen.getByText('Approval Center')).toBeInTheDocument();
+    expect(screen.getByText('System & Provider Health')).toBeInTheDocument();
+    expect(screen.getByText('Open Health Center')).toBeInTheDocument();
+  });
+
+  it('navigates to Monitoring Center and renders incidents, reliability metrics, and recovery controls', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    render(<App />);
+    fireEvent.click(screen.getByText('Monitoring'));
+    await waitFor(() => {
+      expect(screen.getByText('Monitoring & Reliability Center')).toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(screen.getByText('Music generation timeout')).toBeInTheDocument();
+    });
+    expect(screen.getAllByText('50%').length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByText('Retry Stage'));
+    await waitFor(() => {
+      expect(screen.getByText(/Retry succeeded for Neon Monsoon/)).toBeInTheDocument();
+    });
+  });
+
+  it('displays explicit HTTP 403 permission error when Monitoring recovery is unauthorized', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const origFetch = globalThis.fetch;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).includes('/monitoring/projects/1/retry/')) {
+          return new Response(JSON.stringify({}), { status: 403 });
+        }
+        return origFetch(input, init);
+      })
+    );
+    render(<App />);
+    fireEvent.click(screen.getByText('Monitoring'));
+    await waitFor(() => {
+      expect(screen.getByText('Music generation timeout')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByText('Retry Stage'));
+    await waitFor(() => {
+      expect(screen.getByText(/Permission denied \(HTTP 403\)/)).toBeInTheDocument();
+    });
+  });
+
+  it('handles empty Command Center state and API errors gracefully', async () => {
+    const origFetch = globalThis.fetch;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).includes('/command-center/projects/')) {
+          return new Response(JSON.stringify({ total: 0, page: 1, page_size: 20, results: [] }), { status: 200 });
+        }
+        return origFetch(input, init);
+      })
+    );
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText(/No production projects match the current filter\./)).toBeInTheDocument();
+    });
   });
 });

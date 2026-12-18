@@ -1,5 +1,6 @@
 import json
 from unittest.mock import MagicMock, patch
+from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
@@ -274,6 +275,8 @@ class Phase2LyricsAndCriticLoopTests(TestCase):
 class Phase2CeleryAndAPITests(TestCase):
     def setUp(self):
         self.client = APIClient()
+        self.operator = get_user_model().objects.create_user(username="p2_op", password="pw", is_staff=True)
+        self.client.force_authenticate(user=self.operator)
         self.project = ProductionProject.objects.create(
             title="Bengal Twilight", language="Bengali", target_genre="Folk Fusion"
         )

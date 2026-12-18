@@ -1,5 +1,6 @@
 from datetime import date, timedelta
 from unittest.mock import MagicMock, patch
+from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
 from django.utils import timezone
 from googleapiclient.errors import HttpError
@@ -35,52 +36,79 @@ from studio.tasks import generate_analytics_insights_task, sync_channel_analytic
 
 class Phase6OAuthAndAnalyticsProviderTests(TestCase):
     def test_oauth_scope_upgrade_preserves_existing_refresh_token(self):
-        save_encrypted_tokens(
-            {
-                "token": "old_access",
-                "refresh_token": "preserved_refresh_token_123",
-                "scopes": ["https://www.googleapis.com/auth/youtube.upload"],
-                "channel_title": "Midnight Echo",
-            }
-        )
-        mgr = YouTubeOAuthManager(client_secrets_file="dummy.json")
-        self.assertFalse(mgr.has_analytics_scope())
+        from django.contrib.auth.models import User
+        from django.test import override_settings
+        from studio.models import YouTubeChannelConnection, YouTubeChannelStatus, YouTubeOAuthState
 
-        with patch("ai_providers.youtube_oauth.Path.exists", return_value=True), patch(
-            "ai_providers.youtube_oauth.Flow.from_client_secrets_file"
-        ) as mock_flow_cls:
-            SystemSetting.objects.update_or_create(
-                key="youtube_oauth_pending_state", defaults={"value": {"state": "st_ok"}}
+        owner = User.objects.create_user(username="p6_oauth_owner", password="pw")
+        channel = YouTubeChannelConnection.objects.create(
+            owner=owner,
+            channel_id="UC_P6_SCOPE",
+            channel_title="Midnight Echo",
+            status=YouTubeChannelStatus.DISCONNECTED,
+        )
+        from cryptography.fernet import Fernet
+        with override_settings(
+            YOUTUBE_TOKEN_ENCRYPTION_KEYS=Fernet.generate_key().decode(),
+            REQUIRE_DEDICATED_YOUTUBE_ENCRYPTION_KEY=True,
+        ):
+            mgr = YouTubeOAuthManager(client_secrets_file="dummy.json")
+            mgr.store_channel_tokens(
+                channel,
+                access_token="old_access",
+                refresh_token="preserved_refresh_token_123",
+                scopes=["https://www.googleapis.com/auth/youtube.upload"],
             )
-            mock_flow = MagicMock()
-            mock_flow.credentials = MagicMock(
-                token="new_access",
-                refresh_token=None,  # Google omits refresh_token on re-consent
-                token_uri="https://oauth2.googleapis.com/token",
-                client_id="cid",
-                client_secret="csec",
-                scopes=[YOUTUBE_ANALYTICS_SCOPE],
-                expiry=None,
+            self.assertFalse(mgr.get_connection_status(channel_conn=channel)["analytics_authorized"])
+
+            import hashlib
+            YouTubeOAuthState.objects.create(
+                state_hash=hashlib.sha256(b"st_ok").hexdigest(),
+                user=owner,
+                channel_connection=channel,
+                expires_at=timezone.now() + timedelta(minutes=10),
             )
-            mock_flow_cls.return_value = mock_flow
-            res = mgr.exchange_code(code="auth_code", state="st_ok")
-            self.assertTrue(res["connected"])
-            self.assertTrue(mgr.has_analytics_scope())
-            tokens = load_encrypted_tokens()
-            self.assertEqual(tokens["refresh_token"], "preserved_refresh_token_123")
+            with patch("ai_providers.youtube_oauth.Path.exists", return_value=True), patch(
+                "ai_providers.youtube_oauth.Flow.from_client_secrets_file"
+            ) as mock_flow_cls:
+                mock_flow = MagicMock()
+                mock_flow.credentials = MagicMock(
+                    token="new_access",
+                    refresh_token=None,  # Google omits refresh_token on re-consent
+                    token_uri="https://oauth2.googleapis.com/token",
+                    client_id="cid",
+                    client_secret="csec",
+                    scopes=[YOUTUBE_ANALYTICS_SCOPE],
+                    expiry=None,
+                )
+                mock_flow_cls.return_value = mock_flow
+                res = mgr.exchange_channel_code(user=owner, channel_conn=channel, code="auth_code", state="st_ok")
+                self.assertTrue(res["connected"])
+                channel.refresh_from_db()
+                self.assertTrue(mgr.get_connection_status(channel_conn=channel)["analytics_authorized"])
+                tokens = mgr.load_channel_tokens(channel, acting_user=owner)
+                self.assertEqual(tokens["refresh_token"], "preserved_refresh_token_123")
 
     def test_analytics_provider_permission_required_and_error_classification(self):
-        save_encrypted_tokens(
-            {"token": "acc", "refresh_token": "ref", "scopes": ["https://www.googleapis.com/auth/youtube.upload"]}
-        )
-        provider = YouTubeAnalyticsProvider()
+        mock_mgr = MagicMock(spec=YouTubeOAuthManager)
+        mock_mgr.get_connection_status.return_value = {
+            "connected": True,
+            "client_secrets_configured": True,
+            "analytics_authorized": False,
+            "channel_title": "Midnight Echo",
+        }
+        provider = YouTubeAnalyticsProvider(oauth_manager=mock_mgr)
         res = provider.get_channel_daily_report("2026-11-01", "2026-11-30")
         self.assertEqual(res["integration_status"], "permission_required")
 
         # Upgrade scope and test quota / unsupported metrics
-        save_encrypted_tokens(
-            {"token": "acc", "refresh_token": "ref", "scopes": [YOUTUBE_ANALYTICS_SCOPE]}
-        )
+        mock_mgr.get_connection_status.return_value = {
+            "connected": True,
+            "client_secrets_configured": True,
+            "analytics_authorized": True,
+            "channel_title": "Midnight Echo",
+        }
+        mock_mgr.get_credentials.return_value = MagicMock()
         with patch("ai_providers.youtube_analytics.build") as mock_build:
             mock_svc = MagicMock()
             mock_build.return_value = mock_svc
@@ -220,6 +248,8 @@ class Phase6SyncClassificationScoringAndAgentTests(TestCase):
 class Phase6CeleryAndAPITests(TestCase):
     def setUp(self):
         self.client = APIClient()
+        self.operator = get_user_model().objects.create_user(username="p6_op", password="pw", is_staff=True)
+        self.client.force_authenticate(user=self.operator)
         self.project = ProductionProject.objects.create(title="Echoes", language="English")
 
     @override_settings(CELERY_TASK_ALWAYS_EAGER=True)

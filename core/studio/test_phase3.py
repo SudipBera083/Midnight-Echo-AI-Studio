@@ -5,6 +5,7 @@ import struct
 from unittest.mock import MagicMock, patch
 import wave
 from django.contrib.auth.models import User
+from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
@@ -340,6 +341,8 @@ class MusicProductionAndAudioValidationTests(TestCase):
 class Phase3APIAndCeleryTests(TestCase):
     def setUp(self):
         self.client = APIClient()
+        self.operator = get_user_model().objects.create_user(username="p3_op", password="pw", is_staff=True)
+        self.client.force_authenticate(user=self.operator)
         self.project = ProductionProject.objects.create(
             title="Skyline Echo",
             language="English",
@@ -373,7 +376,11 @@ class Phase3APIAndCeleryTests(TestCase):
         r_block = self.client.post(f"/api/v1/music-generations/{self.gen.pk}/approve/")
         self.assertEqual(r_block.status_code, 400)
 
-        # Force blocked for anonymous user
+        # Force blocked for non-staff user
+        non_staff = User.objects.create_user(username="p3_non_staff", password="pw", is_staff=False)
+        self.project.owner = non_staff
+        self.project.save(update_fields=["owner"])
+        self.client.force_authenticate(user=non_staff)
         r_forbid = self.client.post(
             f"/api/v1/music-generations/{self.gen.pk}/approve/",
             {"force": True, "reason": "Override"},

@@ -1,7 +1,8 @@
+from pathlib import Path
 from django.db import transaction
 from django.utils import timezone
 
-from .models import PipelineState, ProductionProject
+from .models import ExecutionStatus, PipelineState, ProductionProject
 
 ORDERED_PIPELINE_STAGES: tuple[str, ...] = (
     PipelineState.IDEA_RESEARCH,
@@ -64,9 +65,15 @@ def check_prerequisite_gate(project: ProductionProject, target_stage: str) -> tu
             return False, "A selected SongIdea is required before lyrics generation."
 
     if target_stage == PipelineState.MUSIC_GENERATION:
+        from agents.phase3 import is_placeholder_lyrics
+
         approved_lyrics = project.lyrics_versions.filter(is_approved=True).first()
-        if not approved_lyrics or not approved_lyrics.validations.filter(passed=True, overall_score__gte=85.0).exists():
-            return False, "Approved and validated lyrics (score >= 85) are required before music generation."
+        if (
+            not approved_lyrics
+            or is_placeholder_lyrics(approved_lyrics)
+            or not approved_lyrics.validations.filter(passed=True, overall_score__gte=85.0).exists()
+        ):
+            return False, "Approved and validated non-placeholder lyrics (score >= 85) are required before music generation."
 
     if target_stage == PipelineState.AUDIO_VALIDATION:
         if not project.music_generations.filter(status="COMPLETED").exists():
@@ -77,9 +84,38 @@ def check_prerequisite_gate(project: ProductionProject, target_stage: str) -> tu
         if not approved_music or not approved_music.validations.filter(passed=True).exists():
             return False, "Approved and validated audio is required before video storyboard."
 
+    if target_stage == PipelineState.VIDEO_GENERATION:
+        sb = project.storyboards.first()
+        if not sb or not sb.scenes.exists():
+            return False, "A VideoStoryboard with scenes is required before video scene generation."
+
     if target_stage == PipelineState.VIDEO_ASSEMBLY:
-        if not project.storyboards.filter(is_approved=True).exists():
-            return False, "An approved VideoStoryboard is required before video assembly."
+        sb = project.storyboards.first()
+        if not sb:
+            return False, "A VideoStoryboard is required before video assembly."
+        scenes = list(sb.scenes.all())
+        if not scenes:
+            return False, "VideoStoryboard has no scenes to assemble."
+        incomplete = [s.scene_number for s in scenes if s.status != ExecutionStatus.COMPLETED]
+        if incomplete:
+            return False, f"All storyboard scenes must complete before assembly (incomplete: {incomplete})."
+        missing_files = [
+            s.scene_number
+            for s in scenes
+            if not s.scene_file_path or not Path(s.scene_file_path).is_file()
+        ]
+        if missing_files:
+            return False, f"Scene output file(s) missing on disk for scenes: {missing_files}."
+        mg = sb.music_generation
+        if not mg or mg.project_id != project.pk or not mg.is_approved:
+            return False, "Approved MusicGeneration for this project is required before video assembly."
+        if not mg.audio_file_path or not Path(mg.audio_file_path).is_file():
+            return False, "Approved audio file is missing on disk."
+
+    if target_stage in (PipelineState.THUMBNAIL_GENERATION, PipelineState.SEO_GENERATION):
+        approved_video = project.video_generations.filter(is_approved=True).first()
+        if not approved_video:
+            return False, f"An approved VideoGeneration is required before {target_stage}."
 
     if target_stage == PipelineState.YOUTUBE_UPLOAD:
         if project.manual_final_approval_required and not project.final_approved:
@@ -87,11 +123,22 @@ def check_prerequisite_gate(project: ProductionProject, target_stage: str) -> tu
         approved_video = project.video_generations.filter(is_approved=True).first()
         if not approved_video or not approved_video.validations.filter(passed=True).exists():
             return False, "Approved and validated final video is required before YouTube upload."
+        if not project.thumbnails.filter(is_selected=True, validation_passed=True).exists():
+            return False, "A selected and validated Thumbnail is required before YouTube upload."
+        if not project.seo_entries.filter(is_approved=True, validation_passed=True).exists():
+            return False, "Approved and validated SEOData is required before YouTube upload."
+        if not project.publishing_jobs.filter(is_approved=True).exists():
+            return False, "An approved PublishingJob is required before YouTube upload."
 
     return True, ""
 
 
-def can_transition(project: ProductionProject, target_state: str) -> tuple[bool, str]:
+def can_transition(
+    project: ProductionProject,
+    target_state: str,
+    *,
+    allow_desktop_audio_handoff: bool = False,
+) -> tuple[bool, str]:
     """Validate whether project can transition from current_state to target_state."""
     current = project.current_state
 
@@ -115,6 +162,18 @@ def can_transition(project: ProductionProject, target_state: str) -> tuple[bool,
         gate_ok, reason = check_prerequisite_gate(project, target_state)
         return gate_ok, reason
 
+    # Narrowly scoped Desktop FULL_SONG_LOOP Audio-to-Video Handoff: IDEA_RESEARCH -> VIDEO_STORYBOARD
+    if (
+        allow_desktop_audio_handoff
+        and current == PipelineState.IDEA_RESEARCH
+        and target_state == PipelineState.VIDEO_STORYBOARD
+    ):
+        if not project.desktop_jobs.filter(job_type="FULL_SONG_LOOP").exists():
+            return False, "A FULL_SONG_LOOP DesktopAutomationJob is required for audio-to-video handoff."
+        if not project.lyrics_versions.filter(is_approved=True).exists():
+            return False, "An approved LyricsVersion is required before video storyboard handoff."
+        return check_prerequisite_gate(project, PipelineState.VIDEO_STORYBOARD)
+
     # Normal forward progression
     expected_next = get_next_stage(current)
     if target_state != expected_next:
@@ -128,10 +187,16 @@ def transition_project(
     project: ProductionProject,
     target_state: str,
     error_message: str = "",
+    *,
+    allow_desktop_audio_handoff: bool = False,
 ) -> ProductionProject:
     """Atomically transition a ProductionProject to target_state with gate checks."""
     locked = ProductionProject.objects.select_for_update().get(pk=project.pk)
-    allowed, reason = can_transition(locked, target_state)
+    allowed, reason = can_transition(
+        locked,
+        target_state,
+        allow_desktop_audio_handoff=allow_desktop_audio_handoff,
+    )
     if not allowed:
         if "required" in reason.lower():
             raise PrerequisiteGateError(reason)

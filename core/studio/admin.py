@@ -9,9 +9,12 @@ from .models import (
     DailyAnalyticsRecord,
     LyricsValidation,
     LyricsVersion,
+    MonitoringAlert,
+    MonitoringIncident,
     MusicGeneration,
     ProductionProject,
     ProviderConfiguration,
+    ProviderHealthCheck,
     PublishingJob,
     ResearchReport,
     SEOData,
@@ -50,6 +53,9 @@ for model in (
     ContentPerformanceProfile,
     AgentExecution,
     ProviderConfiguration,
+    ProviderHealthCheck,
+    MonitoringIncident,
+    MonitoringAlert,
     SystemSetting,
 ):
     admin.site.register(model)

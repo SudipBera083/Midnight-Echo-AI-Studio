@@ -1,6 +1,20 @@
 from datetime import date, timedelta
 import logging
 from celery import shared_task
+
+from .monitoring_tasks import (  # noqa: F401
+    detect_stuck_pipeline_stages_task,
+    reconcile_monitoring_incidents_task,
+    run_system_monitoring_task,
+)
+from .publishing_tasks import (  # noqa: F401
+    publish_initiate_task,
+    publish_preflight_task,
+    publish_reconcile_task,
+    publish_upload_chunks_task,
+    publish_verify_processing_task,
+    publish_verify_publication_task,
+)
 from django.core.cache import cache
 from django.utils import timezone
 
@@ -49,6 +63,31 @@ def health_ping_task(self, message: str = "ping") -> dict:
         "task_id": self.request.id,
         "timestamp": timezone.now().isoformat(),
     }
+
+
+BEAT_HEARTBEAT_REDIS_KEY = "midnight_echo:celery_beat:heartbeat"
+
+
+@shared_task(bind=True, name="studio.beat_heartbeat")
+def beat_heartbeat_task(self) -> dict:
+    """Record a TTL-backed liveness timestamp in Redis when dispatched by Celery Beat."""
+    import os
+    import redis as redis_lib
+    from django.conf import settings
+
+    now_iso = timezone.now().isoformat()
+    ttl_seconds = int(os.getenv("BEAT_HEARTBEAT_TTL_SECONDS", "180"))
+    try:
+        client = redis_lib.Redis.from_url(
+            settings.CELERY_BROKER_URL,
+            socket_connect_timeout=2,
+            socket_timeout=2,
+        )
+        client.set(BEAT_HEARTBEAT_REDIS_KEY, now_iso, ex=ttl_seconds)
+    except Exception as exc:
+        logger.warning("Failed to record Celery Beat heartbeat in Redis: %s", exc)
+        return {"status": "degraded", "timestamp": now_iso}
+    return {"status": "ok", "timestamp": now_iso}
 
 
 @shared_task(
@@ -212,6 +251,301 @@ def generate_next_content_recommendations_task(self, project_id: int | None = No
     return generate_analytics_insights_task(project_id=project_id)
 
 
+@shared_task(
+    bind=True,
+    name="studio.run_project_pipeline",
+    autoretry_for=(ConnectionError, TimeoutError),
+    retry_backoff=True,
+    retry_backoff_max=300,
+    retry_jitter=True,
+    max_retries=3,
+)
+def run_project_pipeline_task(
+    self,
+    project_id: int,
+    payload: dict | None = None,
+    max_stages: int = 18,
+) -> dict:
+    """Execute automated pipeline stages until a human approval gate, failure, or completion."""
+    from .orchestrator import ProductionOrchestrator
+
+    lock_key = f"midnight_echo:lock:pipeline:project:{project_id}"
+    if not cache.add(lock_key, self.request.id or "local", timeout=900):
+        return {
+            "status": "skipped",
+            "project_id": project_id,
+            "reason": f"Pipeline is already locked/running for project {project_id}.",
+        }
+    try:
+        project = ProductionProject.objects.get(pk=project_id)
+        return ProductionOrchestrator().run_until_gate(
+            project, payload=payload, max_stages=max_stages
+        )
+    finally:
+        cache.delete(lock_key)
+
+
+def recover_interrupted_executions(project: ProductionProject | None = None) -> dict:
+    """
+    Mark orphaned RUNNING AgentExecution rows (e.g. after a worker restart) as FAILED
+    with a retryable message so the project can safely resume from its last completed stage.
+    Never auto-approves or auto-publishes.
+    """
+    from .models import AgentExecution
+
+    qs = AgentExecution.objects.filter(status=ExecutionStatus.RUNNING)
+    if project is not None:
+        qs = qs.filter(project=project)
+
+    recovered: list[int] = []
+    now = timezone.now()
+    for ex in qs.select_related("project"):
+        ex.status = ExecutionStatus.FAILED
+        ex.error_message = "Execution interrupted by worker restart; safe to retry."
+        ex.completed_at = now
+        ex.save(update_fields=["status", "error_message", "completed_at", "updated_at"])
+        if ex.project and ex.project.current_state not in (
+            PipelineState.FAILED,
+            PipelineState.CANCELLED,
+            PipelineState.PAUSED,
+        ):
+            transition_project(
+                ex.project,
+                PipelineState.FAILED,
+                error_message="Execution interrupted by worker restart; safe to retry.",
+            )
+        recovered.append(ex.pk)
+    return {"recovered_execution_ids": recovered, "count": len(recovered)}
+
+
+@shared_task(
+    bind=True,
+    name="studio.render_scene_motion",
+    soft_time_limit=600,
+    time_limit=660,
+)
+def render_scene_motion_task(
+    self,
+    project_id: int,
+    scene_id: int,
+    execution_id: int | None = None,
+    replace_scene_file: bool = False,
+) -> dict:
+    """Render SceneVisualShot stills for a VideoScene into a 1920x1080 H.264 MP4 clip."""
+    from agents.motion_renderer import ImageMotionRenderer
+    from .models import AgentExecution, VideoScene
+
+    lock_key = f"midnight_echo:lock:scene:{scene_id}:render_motion"
+    if not cache.add(lock_key, self.request.id or "local", timeout=700):
+        return {
+            "status": "skipped",
+            "project_id": project_id,
+            "scene_id": scene_id,
+            "reason": f"Motion rendering is already running for scene {scene_id}.",
+        }
+
+    execution = AgentExecution.objects.filter(pk=execution_id).first() if execution_id else None
+    try:
+        project = ProductionProject.objects.get(pk=project_id)
+        scene = VideoScene.objects.select_related("storyboard").get(
+            pk=scene_id, storyboard__project=project
+        )
+        if execution is None:
+            execution = AgentExecution.objects.create(
+                project=project,
+                agent_name="ImageMotionRenderer",
+                stage=PipelineState.VIDEO_GENERATION,
+                status=ExecutionStatus.RUNNING,
+                input_payload={"scene_id": scene_id, "replace_scene_file": replace_scene_file},
+                celery_task_id=self.request.id or "",
+                started_at=timezone.now(),
+            )
+        else:
+            execution.status = ExecutionStatus.RUNNING
+            execution.celery_task_id = self.request.id or execution.celery_task_id
+            execution.started_at = execution.started_at or timezone.now()
+            execution.save(update_fields=["status", "celery_task_id", "started_at", "updated_at"])
+
+        result = ImageMotionRenderer().render_scene_shots(
+            project,
+            scene,
+            replace_scene_file=replace_scene_file,
+        )
+        execution.status = ExecutionStatus.COMPLETED
+        execution.output_payload = result
+        execution.completed_at = timezone.now()
+        execution.save(update_fields=["status", "output_payload", "completed_at", "updated_at"])
+        return {
+            "status": ExecutionStatus.COMPLETED,
+            "execution_id": execution.pk,
+            "project_id": project_id,
+            "scene_id": scene_id,
+            **result,
+        }
+    except Exception as exc:
+        err = redact_sensitive_text(str(exc))
+        if execution is not None:
+            execution.status = ExecutionStatus.FAILED
+            execution.error_message = err
+            execution.completed_at = timezone.now()
+            execution.save(update_fields=["status", "error_message", "completed_at", "updated_at"])
+        return {
+            "status": ExecutionStatus.FAILED,
+            "execution_id": execution.pk if execution else None,
+            "project_id": project_id,
+            "scene_id": scene_id,
+            "error_message": err,
+        }
+    finally:
+        cache.delete(lock_key)
+
+
+@shared_task(
+    bind=True,
+    name="studio.assemble_storyboard_video",
+    soft_time_limit=900,
+    time_limit=960,
+)
+def assemble_storyboard_video_task(
+    self,
+    project_id: int,
+    storyboard_id: int,
+    execution_id: int | None = None,
+    aspect_ratio: str = "16:9",
+    normalize_audio: bool = True,
+    preview_only: bool = False,
+) -> dict:
+    """Assemble ordered storyboard VideoScenes with approved MusicGeneration via VideoAssemblyAgent."""
+    from .models import AgentExecution, VideoStoryboard
+
+    lock_key = f"midnight_echo:lock:storyboard:{storyboard_id}:assemble"
+    if not cache.add(lock_key, self.request.id or "local", timeout=1000):
+        return {
+            "status": "skipped",
+            "project_id": project_id,
+            "storyboard_id": storyboard_id,
+            "reason": f"Assembly is already running for storyboard {storyboard_id}.",
+        }
+
+    execution = AgentExecution.objects.filter(pk=execution_id).first() if execution_id else None
+    try:
+        project = ProductionProject.objects.get(pk=project_id)
+        storyboard = VideoStoryboard.objects.get(pk=storyboard_id, project=project)
+        if execution is None:
+            execution = AgentExecution.objects.create(
+                project=project,
+                agent_name="VideoAssemblyAgent",
+                stage=PipelineState.VIDEO_ASSEMBLY,
+                status=ExecutionStatus.RUNNING,
+                input_payload={
+                    "storyboard_id": storyboard.pk,
+                    "aspect_ratio": aspect_ratio,
+                    "normalize_audio": normalize_audio,
+                    "preview_only": preview_only,
+                },
+                celery_task_id=self.request.id or "",
+                started_at=timezone.now(),
+            )
+        else:
+            execution.status = ExecutionStatus.RUNNING
+            execution.celery_task_id = self.request.id or execution.celery_task_id
+            execution.started_at = execution.started_at or timezone.now()
+            execution.save(update_fields=["status", "celery_task_id", "started_at", "updated_at"])
+
+        ctx = AgentContext(
+            project=project,
+            stage=PipelineState.VIDEO_ASSEMBLY,
+            input_payload={
+                "storyboard_id": storyboard.pk,
+                "aspect_ratio": aspect_ratio,
+                "normalize_audio": normalize_audio,
+                "enforce_timeline_completeness": not preview_only,
+                "preview_only": preview_only,
+                "run_validation": True,
+                "use_shortest": preview_only,
+            },
+            celery_task_id=self.request.id or "",
+        )
+        result = VideoAssemblyAgent().run(ctx)
+        if not result.success:
+            execution.status = ExecutionStatus.FAILED
+            execution.output_payload = result.output_payload
+            execution.error_message = redact_sensitive_text(result.error_message)
+            execution.completed_at = timezone.now()
+            execution.save(update_fields=["status", "output_payload", "error_message", "completed_at", "updated_at"])
+            return {
+                "status": ExecutionStatus.FAILED,
+                "execution_id": execution.pk,
+                "project_id": project_id,
+                "storyboard_id": storyboard_id,
+                "error_message": execution.error_message,
+            }
+
+        execution.status = ExecutionStatus.COMPLETED
+        execution.output_payload = result.output_payload
+        execution.completed_at = timezone.now()
+        execution.save(update_fields=["status", "output_payload", "completed_at", "updated_at"])
+        return {
+            "status": ExecutionStatus.COMPLETED,
+            "execution_id": execution.pk,
+            "project_id": project_id,
+            "storyboard_id": storyboard_id,
+            **result.output_payload,
+        }
+    except Exception as exc:
+        err = redact_sensitive_text(str(exc))
+        if execution is not None:
+            execution.status = ExecutionStatus.FAILED
+            execution.error_message = err
+            execution.completed_at = timezone.now()
+            execution.save(update_fields=["status", "error_message", "completed_at", "updated_at"])
+        return {
+            "status": ExecutionStatus.FAILED,
+            "execution_id": execution.pk if execution else None,
+            "project_id": project_id,
+            "storyboard_id": storyboard_id,
+            "error_message": err,
+        }
+    finally:
+        cache.delete(lock_key)
+
+
+@shared_task(
+    bind=True,
+    name="studio.orchestrate_project_stage",
+    autoretry_for=(ConnectionError, TimeoutError),
+    retry_backoff=True,
+    max_retries=2,
+)
+def orchestrate_project_stage_task(
+    self,
+    project_id: int,
+    stage: str | None = None,
+    payload: dict | None = None,
+    advance: bool = False,
+) -> dict:
+    from .orchestrator import ProductionOrchestrator
+
+    project = ProductionProject.objects.get(pk=project_id)
+    orchestrator = ProductionOrchestrator()
+    if advance:
+        res = orchestrator.advance_pipeline(project, payload=payload)
+    else:
+        res = orchestrator.execute_stage(
+            project, stage=stage, payload=payload, celery_task_id=self.request.id or ""
+        )
+    return res.to_dict()
+
+
+@shared_task(bind=True, name="studio.run_provider_health_checks")
+def run_provider_health_checks_task(self, provider_id: str | None = None) -> dict:
+    from .health_center import check_provider_health, run_all_health_checks
+
+    if provider_id:
+        return check_provider_health(provider_id, persist=True).to_dict()
+    return run_all_health_checks(persist=True)
+
+
 @shared_task(bind=True, name="studio.run_lyrics_critic_loop")
 def run_lyrics_critic_loop_task(
     self,
@@ -261,72 +595,6 @@ def generate_music_task(self, project_id: int, input_payload: dict | None = None
         }
     finally:
         cache.delete(lock_key)
-
-
-@shared_task(
-    bind=True,
-    name="studio.sync_channel_analytics",
-    autoretry_for=(ConnectionError, TimeoutError),
-    retry_backoff=True,
-    max_retries=2,
-)
-def sync_channel_analytics_task(self, start_date_iso: str | None = None, end_date_iso: str | None = None) -> dict:
-    end_d = date.fromisoformat(end_date_iso) if end_date_iso else timezone.now().date()
-    start_d = date.fromisoformat(start_date_iso) if start_date_iso else (end_d - timedelta(days=30))
-    job = sync_analytics_data(
-        provider=YouTubeAnalyticsProvider(),
-        start_date=start_d,
-        end_date=end_d,
-        sync_type="channel_daily",
-        celery_task_id=self.request.id or "",
-    )
-    return {
-        "sync_job_id": job.pk,
-        "status": job.status,
-        "integration_status": job.integration_status,
-        "records_synced": job.records_synced,
-        "error_message": job.error_message,
-    }
-
-
-@shared_task(bind=True, name="studio.sync_video_analytics")
-def sync_video_analytics_task(
-    self, youtube_video_id: str, start_date_iso: str | None = None, end_date_iso: str | None = None
-) -> dict:
-    end_d = date.fromisoformat(end_date_iso) if end_date_iso else timezone.now().date()
-    start_d = date.fromisoformat(start_date_iso) if start_date_iso else (end_d - timedelta(days=30))
-    res = YouTubeAnalyticsProvider().get_daily_video_report(start_d.isoformat(), end_d.isoformat(), youtube_video_id)
-    return {"youtube_video_id": youtube_video_id, "integration_status": res.get("integration_status"), "rows": len(res.get("rows", []))}
-
-
-@shared_task(bind=True, name="studio.refresh_content_performance_profiles")
-def refresh_content_performance_profiles_task(self) -> dict:
-    profiles = [compute_performance_profile(v) for v in YouTubeVideo.objects.all()]
-    return {"profiles_refreshed": len(profiles)}
-
-
-@shared_task(bind=True, name="studio.generate_analytics_insights")
-def generate_analytics_insights_task(self, project_id: int | None = None) -> dict:
-    project = (
-        ProductionProject.objects.filter(pk=project_id).first()
-        if project_id
-        else ProductionProject.objects.first()
-    )
-    if not project:
-        return {"success": False, "error_message": "No ProductionProject available."}
-    res = AnalyticsAgent().execute_with_tracking(
-        AgentContext(
-            project=project,
-            stage=PipelineState.ANALYTICS_MONITORING,
-            celery_task_id=self.request.id or "",
-        )
-    )
-    return {"success": res.success, "output": res.output_payload, "error_message": res.error_message}
-
-
-@shared_task(bind=True, name="studio.generate_next_content_recommendations")
-def generate_next_content_recommendations_task(self, project_id: int | None = None) -> dict:
-    return generate_analytics_insights_task(project_id=project_id)
 
 
 @shared_task(bind=True, name="studio.validate_audio")
@@ -433,72 +701,6 @@ def publish_youtube_task(self, project_id: int, publishing_job_id: int) -> dict:
         cache.delete(lock_key)
 
 
-@shared_task(
-    bind=True,
-    name="studio.sync_channel_analytics",
-    autoretry_for=(ConnectionError, TimeoutError),
-    retry_backoff=True,
-    max_retries=2,
-)
-def sync_channel_analytics_task(self, start_date_iso: str | None = None, end_date_iso: str | None = None) -> dict:
-    end_d = date.fromisoformat(end_date_iso) if end_date_iso else timezone.now().date()
-    start_d = date.fromisoformat(start_date_iso) if start_date_iso else (end_d - timedelta(days=30))
-    job = sync_analytics_data(
-        provider=YouTubeAnalyticsProvider(),
-        start_date=start_d,
-        end_date=end_d,
-        sync_type="channel_daily",
-        celery_task_id=self.request.id or "",
-    )
-    return {
-        "sync_job_id": job.pk,
-        "status": job.status,
-        "integration_status": job.integration_status,
-        "records_synced": job.records_synced,
-        "error_message": job.error_message,
-    }
-
-
-@shared_task(bind=True, name="studio.sync_video_analytics")
-def sync_video_analytics_task(
-    self, youtube_video_id: str, start_date_iso: str | None = None, end_date_iso: str | None = None
-) -> dict:
-    end_d = date.fromisoformat(end_date_iso) if end_date_iso else timezone.now().date()
-    start_d = date.fromisoformat(start_date_iso) if start_date_iso else (end_d - timedelta(days=30))
-    res = YouTubeAnalyticsProvider().get_daily_video_report(start_d.isoformat(), end_d.isoformat(), youtube_video_id)
-    return {"youtube_video_id": youtube_video_id, "integration_status": res.get("integration_status"), "rows": len(res.get("rows", []))}
-
-
-@shared_task(bind=True, name="studio.refresh_content_performance_profiles")
-def refresh_content_performance_profiles_task(self) -> dict:
-    profiles = [compute_performance_profile(v) for v in YouTubeVideo.objects.all()]
-    return {"profiles_refreshed": len(profiles)}
-
-
-@shared_task(bind=True, name="studio.generate_analytics_insights")
-def generate_analytics_insights_task(self, project_id: int | None = None) -> dict:
-    project = (
-        ProductionProject.objects.filter(pk=project_id).first()
-        if project_id
-        else ProductionProject.objects.first()
-    )
-    if not project:
-        return {"success": False, "error_message": "No ProductionProject available."}
-    res = AnalyticsAgent().execute_with_tracking(
-        AgentContext(
-            project=project,
-            stage=PipelineState.ANALYTICS_MONITORING,
-            celery_task_id=self.request.id or "",
-        )
-    )
-    return {"success": res.success, "output": res.output_payload, "error_message": res.error_message}
-
-
-@shared_task(bind=True, name="studio.generate_next_content_recommendations")
-def generate_next_content_recommendations_task(self, project_id: int | None = None) -> dict:
-    return generate_analytics_insights_task(project_id=project_id)
-
-
 @shared_task(bind=True, name="studio.generate_scene_video")
 def generate_scene_video_task(self, project_id: int, input_payload: dict | None = None) -> dict:
     project = ProductionProject.objects.get(pk=project_id)
@@ -511,142 +713,6 @@ def generate_scene_video_task(self, project_id: int, input_payload: dict | None 
         )
     )
     return {"success": res.success, "output": res.output_payload, "error_message": res.error_message}
-
-
-@shared_task(bind=True, name="studio.generate_thumbnails")
-def generate_thumbnails_task(self, project_id: int, input_payload: dict | None = None) -> dict:
-    project = ProductionProject.objects.get(pk=project_id)
-    res = ThumbnailAgent().execute_with_tracking(
-        AgentContext(
-            project=project,
-            stage=PipelineState.THUMBNAIL_GENERATION,
-            input_payload=input_payload or {},
-            celery_task_id=self.request.id or "",
-        )
-    )
-    return {"success": res.success, "output": res.output_payload, "error_message": res.error_message}
-
-
-@shared_task(bind=True, name="studio.validate_thumbnail")
-def validate_thumbnail_task(self, thumbnail_id: int) -> dict:
-    thumb = Thumbnail.objects.select_related("project").get(pk=thumbnail_id)
-    res = ThumbnailValidationAgent().execute_with_tracking(
-        AgentContext(
-            project=thumb.project,
-            stage=PipelineState.THUMBNAIL_GENERATION,
-            input_payload={"thumbnail_id": thumb.pk},
-            celery_task_id=self.request.id or "",
-        )
-    )
-    return {"success": res.success, "output": res.output_payload, "error_message": res.error_message}
-
-
-@shared_task(bind=True, name="studio.generate_seo")
-def generate_seo_task(self, project_id: int, input_payload: dict | None = None) -> dict:
-    project = ProductionProject.objects.get(pk=project_id)
-    res = SEOAgent().execute_with_tracking(
-        AgentContext(
-            project=project,
-            stage=PipelineState.SEO_GENERATION,
-            input_payload=input_payload or {},
-            celery_task_id=self.request.id or "",
-        )
-    )
-    return {"success": res.success, "output": res.output_payload, "error_message": res.error_message}
-
-
-@shared_task(
-    bind=True,
-    name="studio.publish_youtube",
-    autoretry_for=(ConnectionError, TimeoutError),
-    retry_backoff=True,
-    retry_backoff_max=300,
-    max_retries=2,
-)
-def publish_youtube_task(self, project_id: int, publishing_job_id: int) -> dict:
-    lock_key = f"midnight_echo:lock:publish:job:{publishing_job_id}"
-    if not cache.add(lock_key, self.request.id or "local", timeout=900):
-        return {"status": "skipped", "reason": "Publishing job is already locked."}
-    try:
-        project = ProductionProject.objects.get(pk=project_id)
-        res = PublishingAgent().execute_with_tracking(
-            AgentContext(
-                project=project,
-                stage=PipelineState.YOUTUBE_UPLOAD,
-                input_payload={"publishing_job_id": publishing_job_id},
-                celery_task_id=self.request.id or "",
-                retry_count=self.request.retries,
-            )
-        )
-        return {"success": res.success, "output": res.output_payload, "error_message": res.error_message}
-    finally:
-        cache.delete(lock_key)
-
-
-@shared_task(
-    bind=True,
-    name="studio.sync_channel_analytics",
-    autoretry_for=(ConnectionError, TimeoutError),
-    retry_backoff=True,
-    max_retries=2,
-)
-def sync_channel_analytics_task(self, start_date_iso: str | None = None, end_date_iso: str | None = None) -> dict:
-    end_d = date.fromisoformat(end_date_iso) if end_date_iso else timezone.now().date()
-    start_d = date.fromisoformat(start_date_iso) if start_date_iso else (end_d - timedelta(days=30))
-    job = sync_analytics_data(
-        provider=YouTubeAnalyticsProvider(),
-        start_date=start_d,
-        end_date=end_d,
-        sync_type="channel_daily",
-        celery_task_id=self.request.id or "",
-    )
-    return {
-        "sync_job_id": job.pk,
-        "status": job.status,
-        "integration_status": job.integration_status,
-        "records_synced": job.records_synced,
-        "error_message": job.error_message,
-    }
-
-
-@shared_task(bind=True, name="studio.sync_video_analytics")
-def sync_video_analytics_task(
-    self, youtube_video_id: str, start_date_iso: str | None = None, end_date_iso: str | None = None
-) -> dict:
-    end_d = date.fromisoformat(end_date_iso) if end_date_iso else timezone.now().date()
-    start_d = date.fromisoformat(start_date_iso) if start_date_iso else (end_d - timedelta(days=30))
-    res = YouTubeAnalyticsProvider().get_daily_video_report(start_d.isoformat(), end_d.isoformat(), youtube_video_id)
-    return {"youtube_video_id": youtube_video_id, "integration_status": res.get("integration_status"), "rows": len(res.get("rows", []))}
-
-
-@shared_task(bind=True, name="studio.refresh_content_performance_profiles")
-def refresh_content_performance_profiles_task(self) -> dict:
-    profiles = [compute_performance_profile(v) for v in YouTubeVideo.objects.all()]
-    return {"profiles_refreshed": len(profiles)}
-
-
-@shared_task(bind=True, name="studio.generate_analytics_insights")
-def generate_analytics_insights_task(self, project_id: int | None = None) -> dict:
-    project = (
-        ProductionProject.objects.filter(pk=project_id).first()
-        if project_id
-        else ProductionProject.objects.first()
-    )
-    if not project:
-        return {"success": False, "error_message": "No ProductionProject available."}
-    res = AnalyticsAgent().execute_with_tracking(
-        AgentContext(
-            project=project,
-            stage=PipelineState.ANALYTICS_MONITORING,
-            celery_task_id=self.request.id or "",
-        )
-    )
-    return {"success": res.success, "output": res.output_payload, "error_message": res.error_message}
-
-
-@shared_task(bind=True, name="studio.generate_next_content_recommendations")
-def generate_next_content_recommendations_task(self, project_id: int | None = None) -> dict:
-    return generate_analytics_insights_task(project_id=project_id)
 
 
 @shared_task(bind=True, name="studio.assemble_video")
@@ -663,142 +729,6 @@ def assemble_video_task(self, project_id: int, input_payload: dict | None = None
     return {"success": res.success, "output": res.output_payload, "error_message": res.error_message}
 
 
-@shared_task(bind=True, name="studio.generate_thumbnails")
-def generate_thumbnails_task(self, project_id: int, input_payload: dict | None = None) -> dict:
-    project = ProductionProject.objects.get(pk=project_id)
-    res = ThumbnailAgent().execute_with_tracking(
-        AgentContext(
-            project=project,
-            stage=PipelineState.THUMBNAIL_GENERATION,
-            input_payload=input_payload or {},
-            celery_task_id=self.request.id or "",
-        )
-    )
-    return {"success": res.success, "output": res.output_payload, "error_message": res.error_message}
-
-
-@shared_task(bind=True, name="studio.validate_thumbnail")
-def validate_thumbnail_task(self, thumbnail_id: int) -> dict:
-    thumb = Thumbnail.objects.select_related("project").get(pk=thumbnail_id)
-    res = ThumbnailValidationAgent().execute_with_tracking(
-        AgentContext(
-            project=thumb.project,
-            stage=PipelineState.THUMBNAIL_GENERATION,
-            input_payload={"thumbnail_id": thumb.pk},
-            celery_task_id=self.request.id or "",
-        )
-    )
-    return {"success": res.success, "output": res.output_payload, "error_message": res.error_message}
-
-
-@shared_task(bind=True, name="studio.generate_seo")
-def generate_seo_task(self, project_id: int, input_payload: dict | None = None) -> dict:
-    project = ProductionProject.objects.get(pk=project_id)
-    res = SEOAgent().execute_with_tracking(
-        AgentContext(
-            project=project,
-            stage=PipelineState.SEO_GENERATION,
-            input_payload=input_payload or {},
-            celery_task_id=self.request.id or "",
-        )
-    )
-    return {"success": res.success, "output": res.output_payload, "error_message": res.error_message}
-
-
-@shared_task(
-    bind=True,
-    name="studio.publish_youtube",
-    autoretry_for=(ConnectionError, TimeoutError),
-    retry_backoff=True,
-    retry_backoff_max=300,
-    max_retries=2,
-)
-def publish_youtube_task(self, project_id: int, publishing_job_id: int) -> dict:
-    lock_key = f"midnight_echo:lock:publish:job:{publishing_job_id}"
-    if not cache.add(lock_key, self.request.id or "local", timeout=900):
-        return {"status": "skipped", "reason": "Publishing job is already locked."}
-    try:
-        project = ProductionProject.objects.get(pk=project_id)
-        res = PublishingAgent().execute_with_tracking(
-            AgentContext(
-                project=project,
-                stage=PipelineState.YOUTUBE_UPLOAD,
-                input_payload={"publishing_job_id": publishing_job_id},
-                celery_task_id=self.request.id or "",
-                retry_count=self.request.retries,
-            )
-        )
-        return {"success": res.success, "output": res.output_payload, "error_message": res.error_message}
-    finally:
-        cache.delete(lock_key)
-
-
-@shared_task(
-    bind=True,
-    name="studio.sync_channel_analytics",
-    autoretry_for=(ConnectionError, TimeoutError),
-    retry_backoff=True,
-    max_retries=2,
-)
-def sync_channel_analytics_task(self, start_date_iso: str | None = None, end_date_iso: str | None = None) -> dict:
-    end_d = date.fromisoformat(end_date_iso) if end_date_iso else timezone.now().date()
-    start_d = date.fromisoformat(start_date_iso) if start_date_iso else (end_d - timedelta(days=30))
-    job = sync_analytics_data(
-        provider=YouTubeAnalyticsProvider(),
-        start_date=start_d,
-        end_date=end_d,
-        sync_type="channel_daily",
-        celery_task_id=self.request.id or "",
-    )
-    return {
-        "sync_job_id": job.pk,
-        "status": job.status,
-        "integration_status": job.integration_status,
-        "records_synced": job.records_synced,
-        "error_message": job.error_message,
-    }
-
-
-@shared_task(bind=True, name="studio.sync_video_analytics")
-def sync_video_analytics_task(
-    self, youtube_video_id: str, start_date_iso: str | None = None, end_date_iso: str | None = None
-) -> dict:
-    end_d = date.fromisoformat(end_date_iso) if end_date_iso else timezone.now().date()
-    start_d = date.fromisoformat(start_date_iso) if start_date_iso else (end_d - timedelta(days=30))
-    res = YouTubeAnalyticsProvider().get_daily_video_report(start_d.isoformat(), end_d.isoformat(), youtube_video_id)
-    return {"youtube_video_id": youtube_video_id, "integration_status": res.get("integration_status"), "rows": len(res.get("rows", []))}
-
-
-@shared_task(bind=True, name="studio.refresh_content_performance_profiles")
-def refresh_content_performance_profiles_task(self) -> dict:
-    profiles = [compute_performance_profile(v) for v in YouTubeVideo.objects.all()]
-    return {"profiles_refreshed": len(profiles)}
-
-
-@shared_task(bind=True, name="studio.generate_analytics_insights")
-def generate_analytics_insights_task(self, project_id: int | None = None) -> dict:
-    project = (
-        ProductionProject.objects.filter(pk=project_id).first()
-        if project_id
-        else ProductionProject.objects.first()
-    )
-    if not project:
-        return {"success": False, "error_message": "No ProductionProject available."}
-    res = AnalyticsAgent().execute_with_tracking(
-        AgentContext(
-            project=project,
-            stage=PipelineState.ANALYTICS_MONITORING,
-            celery_task_id=self.request.id or "",
-        )
-    )
-    return {"success": res.success, "output": res.output_payload, "error_message": res.error_message}
-
-
-@shared_task(bind=True, name="studio.generate_next_content_recommendations")
-def generate_next_content_recommendations_task(self, project_id: int | None = None) -> dict:
-    return generate_analytics_insights_task(project_id=project_id)
-
-
 @shared_task(bind=True, name="studio.validate_video")
 def validate_video_task(self, video_generation_id: int) -> dict:
     vg = VideoGeneration.objects.select_related("project").get(pk=video_generation_id)
@@ -811,139 +741,3 @@ def validate_video_task(self, video_generation_id: int) -> dict:
         )
     )
     return {"success": res.success, "output": res.output_payload, "error_message": res.error_message}
-
-
-@shared_task(bind=True, name="studio.generate_thumbnails")
-def generate_thumbnails_task(self, project_id: int, input_payload: dict | None = None) -> dict:
-    project = ProductionProject.objects.get(pk=project_id)
-    res = ThumbnailAgent().execute_with_tracking(
-        AgentContext(
-            project=project,
-            stage=PipelineState.THUMBNAIL_GENERATION,
-            input_payload=input_payload or {},
-            celery_task_id=self.request.id or "",
-        )
-    )
-    return {"success": res.success, "output": res.output_payload, "error_message": res.error_message}
-
-
-@shared_task(bind=True, name="studio.validate_thumbnail")
-def validate_thumbnail_task(self, thumbnail_id: int) -> dict:
-    thumb = Thumbnail.objects.select_related("project").get(pk=thumbnail_id)
-    res = ThumbnailValidationAgent().execute_with_tracking(
-        AgentContext(
-            project=thumb.project,
-            stage=PipelineState.THUMBNAIL_GENERATION,
-            input_payload={"thumbnail_id": thumb.pk},
-            celery_task_id=self.request.id or "",
-        )
-    )
-    return {"success": res.success, "output": res.output_payload, "error_message": res.error_message}
-
-
-@shared_task(bind=True, name="studio.generate_seo")
-def generate_seo_task(self, project_id: int, input_payload: dict | None = None) -> dict:
-    project = ProductionProject.objects.get(pk=project_id)
-    res = SEOAgent().execute_with_tracking(
-        AgentContext(
-            project=project,
-            stage=PipelineState.SEO_GENERATION,
-            input_payload=input_payload or {},
-            celery_task_id=self.request.id or "",
-        )
-    )
-    return {"success": res.success, "output": res.output_payload, "error_message": res.error_message}
-
-
-@shared_task(
-    bind=True,
-    name="studio.publish_youtube",
-    autoretry_for=(ConnectionError, TimeoutError),
-    retry_backoff=True,
-    retry_backoff_max=300,
-    max_retries=2,
-)
-def publish_youtube_task(self, project_id: int, publishing_job_id: int) -> dict:
-    lock_key = f"midnight_echo:lock:publish:job:{publishing_job_id}"
-    if not cache.add(lock_key, self.request.id or "local", timeout=900):
-        return {"status": "skipped", "reason": "Publishing job is already locked."}
-    try:
-        project = ProductionProject.objects.get(pk=project_id)
-        res = PublishingAgent().execute_with_tracking(
-            AgentContext(
-                project=project,
-                stage=PipelineState.YOUTUBE_UPLOAD,
-                input_payload={"publishing_job_id": publishing_job_id},
-                celery_task_id=self.request.id or "",
-                retry_count=self.request.retries,
-            )
-        )
-        return {"success": res.success, "output": res.output_payload, "error_message": res.error_message}
-    finally:
-        cache.delete(lock_key)
-
-
-@shared_task(
-    bind=True,
-    name="studio.sync_channel_analytics",
-    autoretry_for=(ConnectionError, TimeoutError),
-    retry_backoff=True,
-    max_retries=2,
-)
-def sync_channel_analytics_task(self, start_date_iso: str | None = None, end_date_iso: str | None = None) -> dict:
-    end_d = date.fromisoformat(end_date_iso) if end_date_iso else timezone.now().date()
-    start_d = date.fromisoformat(start_date_iso) if start_date_iso else (end_d - timedelta(days=30))
-    job = sync_analytics_data(
-        provider=YouTubeAnalyticsProvider(),
-        start_date=start_d,
-        end_date=end_d,
-        sync_type="channel_daily",
-        celery_task_id=self.request.id or "",
-    )
-    return {
-        "sync_job_id": job.pk,
-        "status": job.status,
-        "integration_status": job.integration_status,
-        "records_synced": job.records_synced,
-        "error_message": job.error_message,
-    }
-
-
-@shared_task(bind=True, name="studio.sync_video_analytics")
-def sync_video_analytics_task(
-    self, youtube_video_id: str, start_date_iso: str | None = None, end_date_iso: str | None = None
-) -> dict:
-    end_d = date.fromisoformat(end_date_iso) if end_date_iso else timezone.now().date()
-    start_d = date.fromisoformat(start_date_iso) if start_date_iso else (end_d - timedelta(days=30))
-    res = YouTubeAnalyticsProvider().get_daily_video_report(start_d.isoformat(), end_d.isoformat(), youtube_video_id)
-    return {"youtube_video_id": youtube_video_id, "integration_status": res.get("integration_status"), "rows": len(res.get("rows", []))}
-
-
-@shared_task(bind=True, name="studio.refresh_content_performance_profiles")
-def refresh_content_performance_profiles_task(self) -> dict:
-    profiles = [compute_performance_profile(v) for v in YouTubeVideo.objects.all()]
-    return {"profiles_refreshed": len(profiles)}
-
-
-@shared_task(bind=True, name="studio.generate_analytics_insights")
-def generate_analytics_insights_task(self, project_id: int | None = None) -> dict:
-    project = (
-        ProductionProject.objects.filter(pk=project_id).first()
-        if project_id
-        else ProductionProject.objects.first()
-    )
-    if not project:
-        return {"success": False, "error_message": "No ProductionProject available."}
-    res = AnalyticsAgent().execute_with_tracking(
-        AgentContext(
-            project=project,
-            stage=PipelineState.ANALYTICS_MONITORING,
-            celery_task_id=self.request.id or "",
-        )
-    )
-    return {"success": res.success, "output": res.output_payload, "error_message": res.error_message}
-
-
-@shared_task(bind=True, name="studio.generate_next_content_recommendations")
-def generate_next_content_recommendations_task(self, project_id: int | None = None) -> dict:
-    return generate_analytics_insights_task(project_id=project_id)
