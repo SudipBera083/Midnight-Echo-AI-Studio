@@ -16,41 +16,86 @@ class ChatGPTExtractionError(RuntimeError):
     """Raised when ChatGPT response is missing required lyrics or Gemini prompt sections."""
 
 
+def _classify_chatgpt_heading(line: str) -> str | None:
+    """
+    Classify a single line as a ChatGPT section heading:
+    - 'lyrics'
+    - 'gemini_prompt'
+    - 'stop' (a subsequent numbered/unrelated section after prompt)
+    - None (ordinary content)
+    """
+    stripped = line.strip()
+    if not stripped:
+        return None
+
+    if re.match(r"^\[\s*LYRICS\s*\]$", stripped, re.IGNORECASE):
+        return "lyrics"
+    if re.match(r"^\[\s*GEMINI[_\s]*PROMPT\s*\]$", stripped, re.IGNORECASE):
+        return "gemini_prompt"
+
+    # Strip optional Markdown heading markers (#, ##, ###) and optional numbering (1., 2., 3.)
+    without_md = re.sub(r"^#{1,3}\s*", "", stripped)
+    num_match = re.match(r"^(\d+)\.\s+(.+)$", without_md)
+    section_num = int(num_match.group(1)) if num_match else None
+    body = num_match.group(2) if num_match else without_md
+    norm = re.sub(r"[\s\-_]+", " ", body.rstrip(":")).strip().lower()
+
+    if len(norm) > 90:
+        return None
+
+    if re.match(r"^(?:(?:original|final)\s+)?lyric(?:s|\s+draft)?(?:\s*[:(\-].*)?$", norm):
+        return "lyrics"
+
+    if re.match(
+        r"^(?:gemini(?:\s+music(?:\s+generation)?)?|music(?:\s+generation)?)\s+prompt(?:\s*[:(\-].*)?$",
+        norm,
+    ):
+        return "gemini_prompt"
+
+    if section_num is not None and section_num >= 3:
+        return "stop"
+    if norm == "copy production prompt":
+        return "stop"
+    return None
+
+
 def parse_chatgpt_response(response_text: str) -> dict[str, str]:
     """
     Extract both `lyrics` and `gemini_prompt` sections from ChatGPT's response.
     Supports legacy `[LYRICS]` / `[GEMINI_PROMPT]` markers, Markdown headings,
-    and numbered Creative Engine headings (`1. Original Lyrics`, `2. Gemini Music Generation Prompt`).
+    and natural Creative Engine headings (`1. Final lyric draft`, `2. Gemini music-generation prompt`, etc.).
     Raises ChatGPTExtractionError if either expected section is missing.
     """
     text = (response_text or "").strip()
     if not text:
         raise ChatGPTExtractionError("ChatGPT response is empty.")
 
-    lyrics_heading = (
-        r"(?:\[\s*LYRICS\s*\]|#{1,3}\s*(?:1\.\s*)?(?:Original\s+)?Lyrics\b[^\n]*|(?:^|\n)\s*1\.\s*(?:Original\s+)?Lyrics\b[^\n]*)"
-    )
-    prompt_heading = (
-        r"(?:\[\s*GEMINI[_\s]*PROMPT\s*\]|#{1,3}\s*(?:2\.\s*)?(?:Gemini(?:\s+Music)?(?:\s+Generation)?\s+Prompt|Music\s+Prompt)\b[^\n]*|(?:^|\n)\s*2\.\s*(?:Gemini(?:\s+Music)?(?:\s+Generation)?\s+Prompt|Music\s+Prompt)\b[^\n]*)"
-    )
-    next_section = (
-        r"(?:(?:\n|\A)\s*(?:#{1,3}\s*)?3\.\s+[^\n]+|\n\s*Copy production prompt\b|\Z)"
-    )
+    current_section: str | None = None
+    lyrics_lines: list[str] = []
+    prompt_lines: list[str] = []
 
-    lyrics_match = re.search(
-        rf"(?is){lyrics_heading}\s*(.+?)(?={prompt_heading}|\Z)",
-        text,
-    )
-    prompt_match = re.search(
-        rf"(?is){prompt_heading}\s*(.+?)(?={next_section})",
-        text,
-    )
+    for raw_line in text.splitlines():
+        heading = _classify_chatgpt_heading(raw_line)
+        if heading == "lyrics":
+            current_section = "lyrics"
+            continue
+        if heading == "gemini_prompt":
+            current_section = "gemini_prompt"
+            continue
+        if heading == "stop":
+            if current_section == "gemini_prompt":
+                current_section = None
+            continue
 
-    lyrics = lyrics_match.group(1).strip() if lyrics_match else ""
-    gemini_prompt = prompt_match.group(1).strip() if prompt_match else ""
+        if current_section == "lyrics":
+            lyrics_lines.append(raw_line)
+        elif current_section == "gemini_prompt":
+            prompt_lines.append(raw_line)
+
+    lyrics = "\n".join(lyrics_lines).strip()
+    gemini_prompt = "\n".join(prompt_lines).strip()
 
     if gemini_prompt:
-        # Strip optional Creative Engine sublabels at the top of the prompt section
         cleaned_lines: list[str] = []
         stripping_header = True
         for line in gemini_prompt.splitlines():

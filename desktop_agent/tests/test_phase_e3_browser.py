@@ -247,6 +247,65 @@ Acoustic guitar should remain the emotional foundation.
     assert "Prompt detail 79" in parsed_long["gemini_prompt"]
 
 
+def test_parse_chatgpt_response_natural_variations_and_unicode():
+    # Test A: Exact Job #10 response headings
+    job10_like = """Lyric Draft v1.0
+1. Final lyric draft
+Verse 1
+Soft sunlight touches the mist.
+Chorus
+Echoes of dawn carry us home.
+
+2. Gemini music-generation prompt
+Create an ambient acoustic song at 76 BPM with gentle guitar and bansuri.
+
+3. Musical production blueprint
+Opening / Verse 1: sparse guitar.
+"""
+    res_a = parse_chatgpt_response(job10_like)
+    assert "Soft sunlight touches the mist." in res_a["lyrics"]
+    assert "Echoes of dawn carry us home." in res_a["lyrics"]
+    assert "76 BPM" in res_a["gemini_prompt"]
+    assert "Musical production blueprint" not in res_a["gemini_prompt"]
+    assert "sparse guitar" not in res_a["gemini_prompt"]
+
+    # Test C & E: Hyphen, unnumbered, and case variations
+    for lyr_h, prm_h in [
+        ("1. ORIGINAL LYRIC", "2. GEMINI MUSIC-GENERATION PROMPT"),
+        ("final lyric draft", "music generation prompt"),
+        ("Original Lyrics:", "Gemini Music-Generation Prompt (v2):"),
+        ("Lyrics", "Music Generation Prompt"),
+    ]:
+        out = parse_chatgpt_response(f"{lyr_h}\nLine A\n{prm_h}\nPrompt B\n3. Notes\nExcluded")
+        assert out["lyrics"] == "Line A"
+        assert out["gemini_prompt"] == "Prompt B"
+
+    # Test F: Markdown #, ##, ### headings
+    md = "# 1. Final lyric draft\nVerse X\n### 2. Gemini music-generation prompt\nPrompt Y\n## 3. Blueprint\nExcluded"
+    res_f = parse_chatgpt_response(md)
+    assert res_f["lyrics"] == "Verse X"
+    assert res_f["gemini_prompt"] == "Prompt Y"
+
+    # Test H: Empty sections rejected
+    with pytest.raises(ChatGPTExtractionError):
+        parse_chatgpt_response("1. Final lyric draft\n\n2. Gemini music-generation prompt\nValid prompt")
+    with pytest.raises(ChatGPTExtractionError):
+        parse_chatgpt_response("1. Final lyric draft\nValid lyrics\n2. Gemini music-generation prompt\n   ")
+
+    # Test J: Unicode preservation (Hindi, Bengali, English, punctuation)
+    uni_text = (
+        "1. Final Lyrics\n"
+        "भोर की पहली किरण — Dawn's light!\n"
+        "নদীর তীরে শান্তি, সুরের ছোঁয়া।\n"
+        "2. Gemini Music-Generation Prompt\n"
+        "Warm bansuri & acoustic guitar (76 BPM); blend Hindi/Bengali/English mood."
+    )
+    res_j = parse_chatgpt_response(uni_text)
+    assert "भोर की पहली किरण — Dawn's light!" in res_j["lyrics"]
+    assert "নদীর তীরে শান্তি, সুরের ছোঁয়া।" in res_j["lyrics"]
+    assert "blend Hindi/Bengali/English mood." in res_j["gemini_prompt"]
+
+
 def test_chatgpt_dom_fallback_latest_turn_stability_and_chrome_exclusion(tmp_path: Path):
     # I, J, K, L: Mock ChatGPT page using <main> + <h4>ChatGPT said:</h4> (zero article / data-message-author-role)
     site = tmp_path / "site_fallback"

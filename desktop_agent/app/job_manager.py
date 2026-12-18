@@ -127,6 +127,32 @@ class JobManager:
             isinstance(input_payload, dict) and input_payload.get("require_lyrics_approval")
         )
 
+        # Isolate version-specific execution checkpoints when a new active_prompt_version is targeted
+        active_ver_raw = input_payload.get("active_prompt_version") if isinstance(input_payload, dict) else None
+        if active_ver_raw is not None:
+            cp_data = dict(local.get("checkpoint_data") or {})
+            if cp_data.get("active_prompt_version") != active_ver_raw:
+                gemini_steps = {
+                    str(AgentState.OPEN_GEMINI),
+                    str(AgentState.SUBMIT_PROMPT),
+                    str(AgentState.WAIT_GENERATION),
+                    str(AgentState.DOWNLOAD_AUDIO),
+                }
+                completed_set = {s for s in completed_set if s not in gemini_steps}
+                cp_data.pop("manual_fallback_since", None)
+                cp_data.pop("manual_fallback_version", None)
+                cp_data["active_prompt_version"] = active_ver_raw
+                local = self.store.upsert_job(
+                    job_uuid=job_uuid,
+                    backend_job_id=backend_job_id,
+                    project_id=int(backend_job["project"]),
+                    current_step=str(local.get("current_step") or AgentState.CLAIMED),
+                    status=str(local.get("status") or AgentState.CLAIMED),
+                    checkpoint_data=cp_data,
+                    completed_steps=sorted(completed_set),
+                    retry_count=int(local.get("retry_count") or 0),
+                )
+
         # If backend confirms lyrics were explicitly approved, never regenerate ChatGPT steps
         if (
             job_type == "FULL_SONG_LOOP"

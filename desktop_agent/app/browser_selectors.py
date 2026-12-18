@@ -58,10 +58,54 @@ class GeminiSelectors:
         "button[aria-label*='Download' i]",
         "[data-testid='download-audio-button']",
     )
+    audio_only_menu_item: tuple[str, ...] = (
+        "[role='menuitem']:has-text('Audio only')",
+        "button:has-text('Audio only')",
+        "[role='menuitem']:has-text('MP3 track')",
+    )
     error_banner: tuple[str, ...] = (
         "[role='alert']",
         ".error-banner",
         "[data-testid='error-banner']",
+    )
+    music_tool_button: tuple[str, ...] = (
+        "[role='menuitemcheckbox']:has-text('Create music')",
+        "[role='menuitem']:has-text('Create music')",
+        "gem-menu-item:has-text('Create music')",
+        "button:has-text('Create music'):not([aria-label*='close' i])",
+        "button:has-text('Music'):not([aria-label*='close' i])",
+        "[role='button']:has-text('Music'):not([aria-label*='close' i])",
+        "[role='menuitem']:has-text('Music'):not([aria-label*='close' i])",
+        "[data-testid*='music' i]:not([aria-label*='close' i])",
+        "button[aria-label*='Music' i]:not([aria-label*='close' i])",
+    )
+    tools_menu_button: tuple[str, ...] = (
+        "button[aria-label*='Upload & tools' i]",
+        "button[aria-label*='Tools' i]",
+        "button:has-text('Tools')",
+    )
+    music_mode_active: tuple[str, ...] = (
+        "button[aria-label='close Music']",
+        "button[aria-label*='close Music' i]",
+        "div[contenteditable='true'][data-placeholder*='track' i]",
+        "div[contenteditable='true'][data-placeholder*='music' i]",
+        "button[aria-pressed='true']:has-text('Music')",
+        "[role='button'][aria-pressed='true']:has-text('Music')",
+        "[aria-selected='true']:has-text('Music')",
+        "[data-selected='true']:has-text('Music')",
+        "[data-active='true']:has-text('Music')",
+        "[aria-label*='Music' i][aria-pressed='true']",
+        "div[contenteditable='true'][aria-label*='music' i]",
+        "textarea[placeholder*='music' i]",
+    )
+    refusal_patterns: tuple[str, ...] = (
+        "i'm having a hard time fulfilling your request",
+        "having a hard time fulfilling your request",
+        "i cannot fulfill this request",
+        "i can't fulfill this request",
+        "cannot generate music",
+        "can't generate music",
+        "cannot generate audio",
     )
 
 

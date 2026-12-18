@@ -59,6 +59,79 @@ def build_chatgpt_prompt_from_job(backend_job: dict[str, Any]) -> str:
     return "\n".join(lines) if lines else idea
 
 
+def resolve_gemini_prompt_for_job(
+    backend_job: dict,
+    checkpoint_data: dict,
+) -> tuple[str, int | None, int | None]:
+    """
+    Resolve the exact Gemini prompt to submit for a job.
+    When `active_prompt_version` is explicitly configured in `input_payload`,
+    strictly resolve and validate that revision (and its MusicGeneration record
+    if provided) without ever falling back to Version 1 `retrieved_prompt`.
+    """
+    payload = backend_job.get("input_payload") or {}
+    if not isinstance(payload, dict):
+        payload = {}
+
+    active_ver_raw = payload.get("active_prompt_version")
+    if active_ver_raw is None:
+        legacy_prompt = str(checkpoint_data.get("retrieved_prompt") or backend_job.get("retrieved_prompt") or "").strip()
+        if not legacy_prompt:
+            raise ValueError("No Gemini prompt found for job.")
+        return legacy_prompt, None, None
+
+    try:
+        active_ver = int(active_ver_raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid active_prompt_version: {active_ver_raw!r}") from exc
+    if active_ver < 1:
+        raise ValueError(f"active_prompt_version must be >= 1, got {active_ver}.")
+
+    revisions = payload.get("prompt_revisions")
+    if not isinstance(revisions, list):
+        raise ValueError("input_payload.prompt_revisions must be a list when active_prompt_version is set.")
+
+    matches = [r for r in revisions if isinstance(r, dict) and r.get("version") == active_ver]
+    if len(matches) != 1:
+        raise ValueError(
+            f"Expected exactly 1 prompt revision for active_prompt_version={active_ver}, found {len(matches)}."
+        )
+    rev = matches[0]
+    rev_prompt = str(rev.get("prompt") or "").strip()
+    mg_id = rev.get("music_generation_id")
+    if not rev_prompt:
+        raise ValueError(f"Prompt revision v{active_ver} has empty prompt content.")
+    if mg_id is None:
+        raise ValueError(f"Prompt revision v{active_ver} is missing music_generation_id.")
+
+    amg = backend_job.get("active_music_generation")
+    if amg is not None:
+        if not isinstance(amg, dict):
+            raise ValueError("active_music_generation payload must be a dict.")
+        if int(amg.get("id") or 0) != int(mg_id):
+            raise ValueError(
+                f"MusicGeneration mismatch: revision points to #{mg_id}, backend returned #{amg.get('id')}."
+            )
+        if int(amg.get("project") or 0) != int(backend_job.get("project") or 0):
+            raise ValueError("MusicGeneration project does not match job project.")
+        if int(amg.get("version_number") or 0) != active_ver:
+            raise ValueError("MusicGeneration version_number does not match active_prompt_version.")
+        if rev.get("lyrics_version_id") is not None and int(amg.get("lyrics_version") or 0) != int(
+            rev["lyrics_version_id"]
+        ):
+            raise ValueError("MusicGeneration lyrics_version does not match prompt revision.")
+        if amg.get("desktop_job_id") is not None and int(amg["desktop_job_id"]) != int(backend_job.get("id") or 0):
+            raise ValueError("MusicGeneration desktop_job_id does not match job id.")
+        if str(amg.get("status") or "").upper() != "PENDING":
+            raise ValueError(f"MusicGeneration #{mg_id} status must be PENDING, got {amg.get('status')!r}.")
+        mg_prompt = str(amg.get("generation_prompt") or "").strip()
+        if mg_prompt != rev_prompt:
+            raise ValueError("MusicGeneration generation_prompt does not match registered prompt revision.")
+        return mg_prompt, active_ver, int(mg_id)
+
+    return rev_prompt, active_ver, int(mg_id)
+
+
 def run_agent_loop(*, max_cycles: int | None = None) -> None:
     cfg = AgentConfig.from_env()
     logger = configure_logging(cfg.log_dir)
@@ -90,7 +163,11 @@ def run_agent_loop(*, max_cycles: int | None = None) -> None:
             cdp_url=cfg.browser_cdp_url or None,
         )
         chatgpt = ChatGPTController(browser)
-        gemini = GeminiController(browser, generation_timeout_seconds=cfg.generation_timeout_seconds)
+        gemini = GeminiController(
+            browser,
+            generation_timeout_seconds=cfg.generation_timeout_seconds,
+            require_music_mode=True,
+        )
 
         def _handle_chatgpt(backend_job, _local):
             url = backend_job.get("chatgpt_project_url") or cfg.chatgpt_project_url
@@ -99,8 +176,11 @@ def run_agent_loop(*, max_cycles: int | None = None) -> None:
 
         def _handle_gemini(backend_job, local):
             cp = local.get("checkpoint_data") or {}
+            prompt, active_ver, _mg_id = resolve_gemini_prompt_for_job(backend_job, cp)
             fallback_since = cp.get("manual_fallback_since")
-            if fallback_since is not None:
+            if fallback_since is not None and (
+                active_ver is None or cp.get("manual_fallback_version") == active_ver
+            ):
                 manual_hit = find_manual_fallback_audio(
                     cfg.download_dir,
                     since_epoch=float(fallback_since),
@@ -109,8 +189,19 @@ def run_agent_loop(*, max_cycles: int | None = None) -> None:
                 if manual_hit is not None:
                     return manual_hit
             url = backend_job.get("gemini_url") or cfg.gemini_url
-            prompt = cp.get("retrieved_prompt") or backend_job.get("retrieved_prompt") or ""
-            return gemini.submit_with_manual_fallback(url, str(prompt))
+            payload = backend_job.get("input_payload") or {}
+            song_title = str(payload.get("song_title") or "")
+            lyrics = str(cp.get("retrieved_lyrics") or backend_job.get("retrieved_lyrics") or "")
+            res = gemini.submit_with_manual_fallback(
+                url,
+                prompt,
+                song_title=song_title,
+                lyrics=lyrics,
+            )
+            if active_ver is not None and isinstance(res, dict) and isinstance(res.get("checkpoint_updates"), dict):
+                res["checkpoint_updates"]["active_prompt_version"] = active_ver
+                res["checkpoint_updates"]["manual_fallback_version"] = active_ver
+            return res
 
         step_handlers = {
             AgentState.EXTRACT_RESPONSE: _handle_chatgpt,
